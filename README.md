@@ -3,7 +3,7 @@
 <br/>
 <br/>
 
-<img src="Logo.png" alt="ShitMate app icon" width="200" />
+<img src="Logo.png" alt="ShitMate logo" width="380" />
 
 # ShitMate
 
