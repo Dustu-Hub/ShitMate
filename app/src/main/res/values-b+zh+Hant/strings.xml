@@ -1536,4 +1536,7 @@
     <string name="drive_backup_row_subtitle">在你的所有裝置間備份並同步 Replay</string>
     <string name="drive_over_cellular">使用行動數據同步</string>
     <string name="drive_over_cellular_subtitle">關閉時，自動同步會等待 Wi-Fi</string>
+    <string name="share_apk_title">分享 ShitMate</string>
+    <string name="share_apk_subtitle">分享 APK 直接下載連結</string>
+    <string name="share_apk_message">直接下載 ShitMate APK：%1$s</string>
 </resources>

@@ -207,7 +207,9 @@ class ShitMateApplication : Application(), SingletonImageLoader.Factory, Configu
         if (AppSettings.consumeVersionUpdate(BuildConfig.VERSION_CODE)) {
             SingletonImageLoader.get(this).let { loader ->
                 loader.memoryCache?.clear()
-                loader.diskCache?.clear()
+                CoroutineScope(Dispatchers.IO).launch {
+                    loader.diskCache?.clear()
+                }
             }
         }
         // Initialize LastFM with saved settings if available

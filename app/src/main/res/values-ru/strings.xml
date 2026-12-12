@@ -1594,4 +1594,7 @@
     <string name="drive_backup_row_subtitle">Копирование и синхронизация Replay между устройствами</string>
     <string name="drive_over_cellular">Синхронизировать по мобильной сети</string>
     <string name="drive_over_cellular_subtitle">Если выключено, автосинхронизация ждёт Wi-Fi</string>
+    <string name="share_apk_title">Поделиться ShitMate</string>
+    <string name="share_apk_subtitle">Поделиться прямой ссылкой на скачивание APK</string>
+    <string name="share_apk_message">Скачать APK ShitMate напрямую: %1$s</string>
 </resources>

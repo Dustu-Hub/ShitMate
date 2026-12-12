@@ -159,6 +159,9 @@
     <string name="dolby_atmos_open_failed">Couldn’t open Dolby Atmos settings</string>
     <string name="check_for_updates">Check for updates</string>
     <string name="checking_for_updates">Checking for updates…</string>
+    <string name="share_apk_title">Share ShitMate</string>
+    <string name="share_apk_subtitle">Share direct APK download link</string>
+    <string name="share_apk_message">Download ShitMate APK directly: %1$s</string>
     <string name="app_up_to_date">ShitMate is up to date (v%1$s)</string>
     <string name="update_available">Update available: v%1$s</string>
     <string name="software_update">Software Update</string>

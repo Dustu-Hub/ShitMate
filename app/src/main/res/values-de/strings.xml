@@ -1560,4 +1560,7 @@
     <string name="drive_backup_row_subtitle">Replay auf all deinen Geräten sichern und synchronisieren</string>
     <string name="drive_over_cellular">Über mobile Daten synchronisieren</string>
     <string name="drive_over_cellular_subtitle">Wenn aus, warten automatische Synchronisierungen auf WLAN</string>
+    <string name="share_apk_title">ShitMate teilen</string>
+    <string name="share_apk_subtitle">Direkten APK-Downloadlink teilen</string>
+    <string name="share_apk_message">ShitMate-APK direkt herunterladen: %1$s</string>
 </resources>

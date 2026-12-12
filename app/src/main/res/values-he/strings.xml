@@ -1565,4 +1565,7 @@
     <string name="drive_backup_row_subtitle">גיבוי וסנכרון של Replay בין המכשירים שלך</string>
     <string name="drive_over_cellular">סנכרון בחבילת גלישה</string>
     <string name="drive_over_cellular_subtitle">כשכבוי, סנכרונים אוטומטיים ממתינים ל-Wi-Fi</string>
+    <string name="share_apk_title">שתף את ShitMate</string>
+    <string name="share_apk_subtitle">שתף קישור להורדה ישירה של ה-APK</string>
+    <string name="share_apk_message">הורד את קובץ ה-APK של ShitMate ישירות: %1$s</string>
 </resources>

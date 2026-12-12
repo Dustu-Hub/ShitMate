@@ -53,6 +53,8 @@ object AppUpdateChecker {
         "https://api.github.com/repos/$REPO_PATH/releases/latest"
     private const val LATEST_RELEASE_WEB_URL =
         "https://github.com/$REPO_PATH/releases/latest"
+    const val DIRECT_APK_DOWNLOAD_URL =
+        "https://github.com/$REPO_PATH/releases/latest/download/ShitMate.apk"
     private const val MIN_VALID_APK_BYTES = 1_000_000L
 
     private val json = Json { ignoreUnknownKeys = true }

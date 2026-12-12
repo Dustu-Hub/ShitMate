@@ -1561,4 +1561,7 @@
     <string name="drive_backup_row_subtitle">Sauvegarder et synchroniser Replay entre vos appareils</string>
     <string name="drive_over_cellular">Synchroniser via les données mobiles</string>
     <string name="drive_over_cellular_subtitle">Désactivé, les synchronisations automatiques attendent le Wi-Fi</string>
+    <string name="share_apk_title">Partager ShitMate</string>
+    <string name="share_apk_subtitle">Partager le lien de téléchargement direct de l’APK</string>
+    <string name="share_apk_message">Télécharger l’APK ShitMate directement : %1$s</string>
 </resources>

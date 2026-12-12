@@ -1560,4 +1560,7 @@
     <string name="drive_backup_row_subtitle">अपने सभी डिवाइस पर Replay का बैकअप और सिंक करें</string>
     <string name="drive_over_cellular">मोबाइल डेटा पर सिंक करें</string>
     <string name="drive_over_cellular_subtitle">बंद होने पर, ऑटो सिंक Wi-Fi का इंतज़ार करते हैं</string>
+    <string name="share_apk_title">ShitMate शेयर करें</string>
+    <string name="share_apk_subtitle">सीधा APK डाउनलोड लिंक शेयर करें</string>
+    <string name="share_apk_message">ShitMate APK सीधे डाउनलोड करें: %1$s</string>
 </resources>

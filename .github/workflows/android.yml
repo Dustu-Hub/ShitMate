@@ -44,7 +44,7 @@ jobs:
         printf 'storeFile=shitmate.jks\nstorePassword=android\nkeyAlias=androiddebugkey\nkeyPassword=android\n' > keystore.properties
 
     - name: Build ShitMate Phone APK
-      run: ./gradlew :app:assembleProdDebug :app:assembleDevDebug -Pshitmate.bundleWear=false --stacktrace
+      run: ./gradlew :app:assembleProdRelease :app:assembleDevRelease -Pshitmate.bundleWear=false --stacktrace
 
     - name: Prepare APK
       run: |
@@ -57,8 +57,8 @@ jobs:
         echo "Detected version: v$VERSION"
 
         mkdir -p release_apk
-        # Copy production APKs
-        for f in app/build/outputs/apk/prod/debug/*.apk; do
+        # Copy production release APKs
+        for f in app/build/outputs/apk/prod/release/*.apk; do
           if [ -f "$f" ]; then
             if [[ "$f" == *"arm64"* ]]; then
               cp "$f" release_apk/ShitMate-arm64.apk
@@ -73,8 +73,8 @@ jobs:
             fi
           fi
         done
-        # Copy dev APKs for users on com.dev.shitmate
-        for f in app/build/outputs/apk/dev/debug/*.apk; do
+        # Copy dev release APKs for users on com.dev.shitmate
+        for f in app/build/outputs/apk/dev/release/*.apk; do
           if [ -f "$f" ]; then
             if [[ "$f" == *"arm64"* ]]; then
               cp "$f" release_apk/ShitMate-dev-arm64.apk
@@ -84,7 +84,7 @@ jobs:
           fi
         done
         if [ ! -f release_apk/ShitMate.apk ]; then
-          first_apk=$(ls app/build/outputs/apk/prod/debug/*.apk app/build/outputs/apk/dev/debug/*.apk 2>/dev/null | head -n 1)
+          first_apk=$(ls app/build/outputs/apk/prod/release/*.apk app/build/outputs/apk/dev/release/*.apk 2>/dev/null | head -n 1)
           cp "$first_apk" release_apk/ShitMate.apk
         fi
         ls -la release_apk/

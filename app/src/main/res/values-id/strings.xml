@@ -1536,4 +1536,7 @@
     <string name="drive_backup_row_subtitle">Cadangkan dan sinkronkan Replay di semua perangkat Anda</string>
     <string name="drive_over_cellular">Sinkronkan lewat data seluler</string>
     <string name="drive_over_cellular_subtitle">Jika nonaktif, sinkronisasi otomatis menunggu Wi-Fi</string>
+    <string name="share_apk_title">Bagikan ShitMate</string>
+    <string name="share_apk_subtitle">Bagikan tautan unduhan langsung APK</string>
+    <string name="share_apk_message">Unduh langsung APK ShitMate: %1$s</string>
 </resources>

@@ -1409,4 +1409,7 @@
     <string name="drive_backup_row_subtitle">모든 기기에서 Replay 백업 및 동기화</string>
     <string name="drive_over_cellular">모바일 데이터로 동기화</string>
     <string name="drive_over_cellular_subtitle">끄면 자동 동기화가 Wi-Fi를 기다립니다</string>
+    <string name="share_apk_title">ShitMate 공유</string>
+    <string name="share_apk_subtitle">APK 직접 다운로드 링크 공유</string>
+    <string name="share_apk_message">ShitMate APK 직접 다운로드: %1$s</string>
 </resources>

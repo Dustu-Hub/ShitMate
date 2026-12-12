@@ -1542,4 +1542,7 @@
     <string name="drive_backup_row_subtitle">สำรองและซิงค์ Replay ในทุกอุปกรณ์ของคุณ</string>
     <string name="drive_over_cellular">ซิงค์ผ่านอินเทอร์เน็ตมือถือ</string>
     <string name="drive_over_cellular_subtitle">เมื่อปิด การซิงค์อัตโนมัติจะรอ Wi-Fi</string>
+    <string name="share_apk_title">แชร์ ShitMate</string>
+    <string name="share_apk_subtitle">แชร์ลิงก์ดาวน์โหลด APK โดยตรง</string>
+    <string name="share_apk_message">ดาวน์โหลดไฟล์ APK ของ ShitMate โดยตรง: %1$s</string>
 </resources>

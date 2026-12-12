@@ -1517,4 +1517,7 @@
     <string name="drive_backup_row_subtitle">Replay\'i tüm cihazlarınızda yedekleyin ve eşitleyin</string>
     <string name="drive_over_cellular">Mobil veriyle eşitle</string>
     <string name="drive_over_cellular_subtitle">Kapalıyken otomatik eşitlemeler Wi-Fi\'ı bekler</string>
+    <string name="share_apk_title">ShitMate’i Paylaş</string>
+    <string name="share_apk_subtitle">Doğrudan APK indirme bağlantısını paylaş</string>
+    <string name="share_apk_message">ShitMate APK’sını doğrudan indir: %1$s</string>
 </resources>

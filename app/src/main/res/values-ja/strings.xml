@@ -1537,4 +1537,7 @@
     <string name="drive_backup_row_subtitle">Replay をすべてのデバイスでバックアップ・同期</string>
     <string name="drive_over_cellular">モバイルデータで同期</string>
     <string name="drive_over_cellular_subtitle">オフの場合、自動同期は Wi-Fi 接続を待ちます</string>
+    <string name="share_apk_title">ShitMate を共有</string>
+    <string name="share_apk_subtitle">APK の直接ダウンロードリンクを共有</string>
+    <string name="share_apk_message">ShitMate APK を直接ダウンロード: %1$s</string>
 </resources>

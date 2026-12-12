@@ -1602,4 +1602,7 @@
     <string name="drive_backup_row_subtitle">Kopia i synchronizacja Replay na wszystkich urządzeniach</string>
     <string name="drive_over_cellular">Synchronizuj przez dane komórkowe</string>
     <string name="drive_over_cellular_subtitle">Gdy wyłączone, automatyczne synchronizacje czekają na Wi-Fi</string>
+    <string name="share_apk_title">Udostępnij ShitMate</string>
+    <string name="share_apk_subtitle">Udostępnij bezpośredni link do pobrania APK</string>
+    <string name="share_apk_message">Pobierz bezpośrednio plik APK ShitMate: %1$s</string>
 </resources>

@@ -1476,4 +1476,7 @@
     <string name="drive_backup_row_subtitle">Sao lưu và đồng bộ Replay trên mọi thiết bị</string>
     <string name="drive_over_cellular">Đồng bộ qua dữ liệu di động</string>
     <string name="drive_over_cellular_subtitle">Khi tắt, đồng bộ tự động sẽ chờ Wi-Fi</string>
+    <string name="share_apk_title">Chia sẻ ShitMate</string>
+    <string name="share_apk_subtitle">Chia sẻ liên kết tải xuống APK trực tiếp</string>
+    <string name="share_apk_message">Tải xuống trực tiếp APK ShitMate: %1$s</string>
 </resources>

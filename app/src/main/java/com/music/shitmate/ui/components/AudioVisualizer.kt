@@ -20,6 +20,8 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.launch
 import kotlin.random.Random
 
 /**
@@ -41,26 +43,37 @@ fun AudioVisualizer(
     val barScales = remember(barCount) {
         List(barCount) { Animatable(0.15f) }
     }
+    val barBrush = remember(barColor, accentColor) {
+        Brush.verticalGradient(
+            colors = listOf(accentColor.copy(alpha = 0.85f), barColor),
+        )
+    }
 
     LaunchedEffect(isPlaying) {
-        if (isPlaying) {
-            barScales.forEachIndexed { index, animatable ->
-                val baseDuration = 350 + (index % 5) * 80
-                val target = 0.35f + Random.nextFloat() * 0.65f
-                animatable.animateTo(
-                    targetValue = target,
-                    animationSpec = infiniteRepeatable(
-                        animation = tween(durationMillis = baseDuration, easing = LinearEasing),
-                        repeatMode = RepeatMode.Reverse,
-                    ),
-                )
-            }
-        } else {
-            barScales.forEach { animatable ->
-                animatable.animateTo(
-                    targetValue = 0.12f,
-                    animationSpec = tween(durationMillis = 300),
-                )
+        coroutineScope {
+            if (isPlaying) {
+                barScales.forEachIndexed { index, animatable ->
+                    val baseDuration = 350 + (index % 5) * 80
+                    val target = 0.35f + Random.nextFloat() * 0.65f
+                    launch {
+                        animatable.animateTo(
+                            targetValue = target,
+                            animationSpec = infiniteRepeatable(
+                                animation = tween(durationMillis = baseDuration, easing = LinearEasing),
+                                repeatMode = RepeatMode.Reverse,
+                            ),
+                        )
+                    }
+                }
+            } else {
+                barScales.forEach { animatable ->
+                    launch {
+                        animatable.animateTo(
+                            targetValue = 0.12f,
+                            animationSpec = tween(durationMillis = 300),
+                        )
+                    }
+                }
             }
         }
     }
@@ -83,11 +96,7 @@ fun AudioVisualizer(
             val top = (canvasHeight - currentBarH) / 2f
 
             drawRoundRect(
-                brush = Brush.verticalGradient(
-                    colors = listOf(accentColor.copy(alpha = 0.85f), barColor),
-                    startY = top,
-                    endY = top + currentBarH,
-                ),
+                brush = barBrush,
                 topLeft = Offset(left, top),
                 size = Size(barWidth, currentBarH),
                 cornerRadius = CornerRadius(barWidth / 2f, barWidth / 2f),
