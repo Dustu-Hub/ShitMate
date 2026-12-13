@@ -11,6 +11,17 @@ permissions:
 jobs:
   build-apk:
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - flavor: prod
+            task: assembleProdRelease
+          - flavor: dev
+            task: assembleDevRelease
+    outputs:
+      app_version: ${{ steps.prepare.outputs.app_version }}
+      release_name: ${{ steps.prepare.outputs.release_name }}
 
     steps:
     - name: Checkout Repository
@@ -43,53 +54,72 @@ jobs:
         cp shitmate.jks ~/.android/debug.keystore
         printf 'storeFile=shitmate.jks\nstorePassword=android\nkeyAlias=androiddebugkey\nkeyPassword=android\n' > keystore.properties
 
-    - name: Build ShitMate Phone APK
-      run: ./gradlew :app:assembleProdRelease :app:assembleDevRelease -Pshitmate.bundleWear=false --stacktrace
+    - name: Build ShitMate ${{ matrix.flavor }} Release APK
+      run: ./gradlew :app:${{ matrix.task }} -Pshitmate.bundleWear=false --stacktrace
 
     - name: Prepare APK
+      id: prepare
       run: |
         VERSION=$(sed -nE 's/.*extra\["shitmateVersionName"\] = "([^"]+)".*/\1/p' build.gradle.kts)
         if [ -z "$VERSION" ]; then
           VERSION="2.0.4"
         fi
-        echo "APP_VERSION=v$VERSION" >> $GITHUB_ENV
-        echo "RELEASE_NAME=ShitMate v$VERSION" >> $GITHUB_ENV
+        echo "app_version=v$VERSION" >> $GITHUB_OUTPUT
+        echo "release_name=ShitMate v$VERSION" >> $GITHUB_OUTPUT
         echo "Detected version: v$VERSION"
 
         mkdir -p release_apk
-        # Copy production release APKs
-        for f in app/build/outputs/apk/prod/release/*.apk; do
-          if [ -f "$f" ]; then
-            if [[ "$f" == *"arm64"* ]]; then
-              cp "$f" release_apk/ShitMate-arm64.apk
-              cp "$f" "release_apk/ShitMate-v${VERSION}.apk"
-            elif [[ "$f" == *"universal"* ]]; then
-              cp "$f" release_apk/ShitMate-Universal.apk
-              cp "$f" release_apk/ShitMate.apk
-            elif [[ "$f" == *"v7a"* ]]; then
-              cp "$f" release_apk/ShitMate-armeabi-v7a.apk
-            elif [[ "$f" == *"x86_64"* ]]; then
-              cp "$f" release_apk/ShitMate-x86_64.apk
+        if [ "${{ matrix.flavor }}" = "prod" ]; then
+          for f in app/build/outputs/apk/prod/release/*.apk; do
+            if [ -f "$f" ]; then
+              if [[ "$f" == *"arm64"* ]]; then
+                cp "$f" release_apk/ShitMate-arm64.apk
+                cp "$f" "release_apk/ShitMate-v${VERSION}.apk"
+              elif [[ "$f" == *"universal"* ]]; then
+                cp "$f" release_apk/ShitMate-Universal.apk
+                cp "$f" release_apk/ShitMate.apk
+              elif [[ "$f" == *"v7a"* ]]; then
+                cp "$f" release_apk/ShitMate-armeabi-v7a.apk
+              elif [[ "$f" == *"x86_64"* ]]; then
+                cp "$f" release_apk/ShitMate-x86_64.apk
+              fi
             fi
-          fi
-        done
-        # Copy dev release APKs for users on com.dev.shitmate
-        for f in app/build/outputs/apk/dev/release/*.apk; do
-          if [ -f "$f" ]; then
-            if [[ "$f" == *"arm64"* ]]; then
-              cp "$f" release_apk/ShitMate-dev-arm64.apk
-            elif [[ "$f" == *"universal"* ]]; then
-              cp "$f" release_apk/ShitMate-dev-Universal.apk
+          done
+        else
+          for f in app/build/outputs/apk/dev/release/*.apk; do
+            if [ -f "$f" ]; then
+              if [[ "$f" == *"arm64"* ]]; then
+                cp "$f" release_apk/ShitMate-dev-arm64.apk
+              elif [[ "$f" == *"universal"* ]]; then
+                cp "$f" release_apk/ShitMate-dev-Universal.apk
+              fi
             fi
-          fi
-        done
-        if [ ! -f release_apk/ShitMate.apk ]; then
-          first_apk=$(ls app/build/outputs/apk/prod/release/*.apk app/build/outputs/apk/dev/release/*.apk 2>/dev/null | head -n 1)
-          cp "$first_apk" release_apk/ShitMate.apk
+          done
         fi
         ls -la release_apk/
 
-    - name: Upload APK Artifact
+    - name: Upload Flavor APK Artifact
+      uses: actions/upload-artifact@v4
+      with:
+        name: ShitMate-${{ matrix.flavor }}-APKs
+        path: release_apk/
+
+  publish-release:
+    needs: build-apk
+    runs-on: ubuntu-latest
+
+    steps:
+    - name: Download Built APKs
+      uses: actions/download-artifact@v4
+      with:
+        pattern: ShitMate-*-APKs
+        path: release_apk
+        merge-multiple: true
+
+    - name: Verify Combined APKs
+      run: ls -la release_apk/
+
+    - name: Upload Combined APK Artifact
       uses: actions/upload-artifact@v4
       with:
         name: ShitMate-APKs
@@ -98,16 +128,16 @@ jobs:
     - name: Publish GitHub Release with APK
       uses: softprops/action-gh-release@v2
       with:
-        tag_name: ${{ env.APP_VERSION }}
-        name: ${{ env.RELEASE_NAME }}
+        tag_name: ${{ needs.build-apk.outputs.app_version }}
+        name: ${{ needs.build-apk.outputs.release_name }}
         body: |
-          ### ${{ env.RELEASE_NAME }} Release
+          ### ${{ needs.build-apk.outputs.release_name }} Release
           
           Direct Android APK downloads attached below:
           - ⬇️ **ShitMate.apk** (Universal - works on all devices)
           - ⬇️ **ShitMate-arm64.apk** (Optimized for modern 64-bit phones)
           
-          #### What's New in ${{ env.RELEASE_NAME }}:
+          #### What's New in ${{ needs.build-apk.outputs.release_name }}:
           - 🎵 **Listen Together**: Free real-time party sync backend powered by Render Go server
           - 🔗 Clean party invite sharing with 6-character room codes (removed broken web link)
           - 🔄 **Reliable In-App Updater**: Added rate-limit-free GitHub fallback, Android 11+ `<queries>` installer visibility, automatic resume after Unknown Sources permission, APK integrity checks, and clear Up-to-date / Error dialogs
