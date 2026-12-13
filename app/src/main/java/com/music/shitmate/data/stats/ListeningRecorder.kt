@@ -90,6 +90,10 @@ object ListeningRecorder {
         }
     }
 
+    /** Optional hook notified when playback stops/pauses and flushes stats. */
+    @Volatile
+    var onStoppedListener: (() -> Unit)? = null
+
     /**
      * Playback stopped, paused, or moved on.
      *
@@ -104,6 +108,7 @@ object ListeningRecorder {
         playCounted = false
         samplesSinceFlush = 0
         ListeningStats.flush()
+        onStoppedListener?.invoke()
     }
 
     // ── Filling in what the queue didn't carry ──────────────────────────────

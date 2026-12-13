@@ -12,6 +12,8 @@ import com.music.shitmate.data.stats.ListeningStats
 import com.music.shitmate.data.stats.RankedSong
 import com.music.shitmate.data.stats.ReplayYearData
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.drop
 import java.time.LocalDate
 import java.time.Month
 import java.util.Locale
@@ -208,8 +210,15 @@ fun rememberReplayYear(active: Boolean): ReplayYear? {
         if (!active) return@LaunchedEffect
         val shown = ReplayYear.yearShown(LocalDate.now()) ?: run { year = null; return@LaunchedEffect }
         delay(HOME_SETTLE_MS)
-        val data = ListeningStats.year(shown)
-        year = if (data.summary.isEmpty) null else ReplayYear(data)
+        suspend fun reload() {
+            val data = ListeningStats.year(shown)
+            year = if (data.summary.isEmpty) null else ReplayYear(data)
+        }
+        reload()
+        ListeningStats.revision.drop(1).collectLatest {
+            delay(HOME_SETTLE_MS)
+            reload()
+        }
     }
     return year
 }

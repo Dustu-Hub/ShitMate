@@ -41,8 +41,8 @@ buildscript {
  * No "v" in the name — the in-app updater reads it as a number; the "v" is the
  * release tag's alone.
  */
-extra["shitmateVersionCode"] = 209
-extra["shitmateVersionName"] = "2.0.9"
+extra["shitmateVersionCode"] = 210
+extra["shitmateVersionName"] = "2.0.10"
 
 /*
  * Bump this by hand before cutting each sideloaded test build ("beta2",

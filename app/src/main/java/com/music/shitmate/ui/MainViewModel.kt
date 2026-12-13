@@ -19,6 +19,8 @@ import com.music.shitmate.data.TopPicks
 import com.music.shitmate.data.AppleArtistPhotos
 import com.music.shitmate.data.model.ArtistRef
 import com.music.shitmate.data.model.TopPick
+import com.music.shitmate.data.backup.DriveBackup
+import com.music.shitmate.data.stats.ListeningAccountScope
 import com.music.shitmate.data.stats.ListeningStats
 import com.music.shitmate.data.stats.ReplayPeriod
 import android.util.Log
@@ -1689,11 +1691,16 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                 val accountId = _activeAccountId.value
                 val profileId = _activeProfileId.value
                 val session = accountId?.let { id -> authStore.sessions.firstOrNull { it.accountId == id } }
+                val resolvedEmail = ListeningAccountScope.normalizeEmail(account.email)
+                    ?: ListeningAccountScope.normalizeEmail(session?.email)
                 val updated = session?.let { saved -> saved.copy(
-                    name = account.name, email = account.email,
+                    name = account.name,
+                    email = resolvedEmail ?: saved.email.ifBlank { account.email },
                     profiles = saved.profiles.map { profile ->
                         if (profile.profileId == profileId) profile.copy(
-                            name = account.name, handle = account.email, avatar = account.thumbnailUrl,
+                            name = account.name,
+                            handle = account.email,
+                            avatar = account.thumbnailUrl,
                         ) else profile
                     },
                 ) }
@@ -1701,6 +1708,11 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                     authStore.upsertSession(updated, activate = false)
                     _googleAccounts.value = authStore.sessions
                 }
+                syncListeningAccount(resolvedEmail)
+            } else if (account != null) {
+                val resolvedEmail = ListeningAccountScope.normalizeEmail(account.email)
+                    ?: ListeningAccountScope.normalizeEmail(authStore.activeSession?.email)
+                syncListeningAccount(resolvedEmail)
             }
         }
     }
@@ -3576,11 +3588,13 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                 known.profileId == profile.profileId ||
                     (hasRealIdentity && known.profileId.startsWith("profile:"))
             } + profile
+            val resolvedEmail = ListeningAccountScope.normalizeEmail(account.email)
+                ?: ListeningAccountScope.normalizeEmail(previous?.email)
             val stored = GoogleAccountSession(
                 accountId = accountId,
                 cookie = session.cookie,
                 name = account.name,
-                email = account.email,
+                email = resolvedEmail ?: account.email,
                 profiles = profiles,
                 activeProfileId = profile.profileId,
             )
@@ -3597,6 +3611,8 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             _account.value = account
             _channels.value = emptyList()
             _signedIn.value = true
+
+            syncListeningAccount(resolvedEmail, clearOptOut = (mode == WebSessionMode.SIGN_IN))
 
             // Every resolver verdict and personalised page belongs to the
             // identity that was active before validation succeeded.
@@ -3644,6 +3660,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         _selectedChannelName.value = profile.name
         StreamResolver.onSessionChanged()
         clearListenerState(restoreCached = true)
+        syncListeningAccount(ListeningAccountScope.normalizeEmail(updated.email))
         reloadForAccount()
     }
 
@@ -3785,7 +3802,17 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         _playlistOwned.value = emptyMap()
         ownershipInFlight.clear()
         _songMenu.value = null
+        syncListeningAccount(null)
         loadHome()
+    }
+
+    private fun syncListeningAccount(email: String?, clearOptOut: Boolean = false) {
+        DriveBackup.onAppAccountChanged(
+            context = getApplication(),
+            rawEmail = email,
+            allowConsentPrompt = true,
+            clearUserOptOut = clearOptOut,
+        )
     }
 
     private fun Throwable.friendly(): String = when {

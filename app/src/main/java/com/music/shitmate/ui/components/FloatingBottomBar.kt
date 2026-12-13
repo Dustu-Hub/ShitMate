@@ -220,7 +220,7 @@ fun FloatingBottomBar(
     val currentLastIndex by rememberUpdatedState(tabs.lastIndex)
     val currentOnTabSelected by rememberUpdatedState(onTabSelected)
 
-    val pillTargetPx = if (tabStepPx > 0f) {
+    val pillTargetPx = if (tabStepPx > 0f && selectedIndex in tabs.indices) {
         selectedIndex * tabStepPx + dragOffset
     } else 0f
 
@@ -270,7 +270,7 @@ fun FloatingBottomBar(
             .border(GLASS_EDGE_WIDTH, GLASS_EDGE_COLOR, pillShape)
             .padding(horizontal = PILL_INSET, vertical = PILL_INSET),
     ) {
-        if (tabWidthPx > 0f) {
+        if (tabWidthPx > 0f && selectedIndex in tabs.indices) {
             Box(
                 modifier = Modifier
                     .width(with(density) { tabWidthPx.toDp() })
@@ -308,6 +308,10 @@ fun FloatingBottomBar(
                         },
                         onDragCancel = { dragOffset = 0f },
                         onDragEnd = {
+                            if (dragStartIndex !in 0..currentLastIndex) {
+                                dragOffset = 0f
+                                return@detectHorizontalDragGestures
+                            }
                             val step = currentTabStepPx
                             if (step > 0f) {
                                 val absoluteIndexFloat = (dragStartIndex + totalDrag / step)
@@ -320,6 +324,7 @@ fun FloatingBottomBar(
                             dragOffset = 0f
                         },
                         onHorizontalDrag = { _, delta ->
+                            if (dragStartIndex !in 0..currentLastIndex) return@detectHorizontalDragGestures
                             val step = currentTabStepPx
                             if (step <= 0f) return@detectHorizontalDragGestures
                             totalDrag += delta

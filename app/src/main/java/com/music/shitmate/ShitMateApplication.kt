@@ -40,6 +40,7 @@ import com.music.shitmate.data.settings.AppSettings
 import com.music.shitmate.data.settings.SearchHistory
 import com.music.shitmate.data.sources.SourceRegistry
 import com.music.shitmate.data.stats.ArtistFacts
+import com.music.shitmate.data.stats.ListeningAccountScope
 import com.music.shitmate.data.stats.ListeningStats
 import com.music.shitmate.download.Downloads
 import com.music.shitmate.download.PlaylistSync
@@ -180,10 +181,15 @@ class ShitMateApplication : Application(), SingletonImageLoader.Factory, Configu
         // Before anything could run a scheduled backup: its worker reads the
         // account and the schedule this loads.
         com.music.shitmate.data.backup.DriveBackup.init(this)
-        // The device's own listening record. Opened here rather than in
+        val initialListeningEmail = ListeningAccountScope.normalizeEmail(restoredSession?.email)
+            ?: com.music.shitmate.data.backup.DriveBackup.legacyConnectedEmail()
+        // The active Gmail account's listening record. Opened here rather than in
         // PlaybackService because the Replay page reads it from the UI side and
-        // both live in this process — one owner, one directory.
-        ListeningStats.init(this)
+        // both live in this process — one owner, one scoped directory.
+        ListeningStats.init(this, initialListeningEmail)
+        if (restoredSession != null && initialListeningEmail != null) {
+            com.music.shitmate.data.backup.DriveBackup.onAppAccountChanged(this, initialListeningEmail)
+        }
         // After AppSettings, whose switch decides whether half of it runs.
         ArtistFacts.init(this)
         // One cache directory can only be opened once per process, and

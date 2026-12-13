@@ -8,6 +8,8 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.platform.LocalContext
+import com.music.shitmate.data.backup.DriveBackup
 import com.music.shitmate.data.stats.ArtistFacts
 import com.music.shitmate.data.stats.ListeningStats
 import com.music.shitmate.data.stats.ReplayPeriod
@@ -72,13 +74,23 @@ fun rememberReplayState(active: Boolean, pageOpen: Boolean): Pair<ReplayState, (
     var summary by remember { mutableStateOf<ReplaySummary?>(null) }
     var loading by remember { mutableStateOf(true) }
     var memberSince by remember { mutableStateOf<String?>(null) }
+    val appContext = LocalContext.current.applicationContext
 
     LaunchedEffect(active) {
         if (!active) return@LaunchedEffect
+        DriveBackup.syncIfStale(appContext)
         // A directory listing, so off the composition's thread.
         memberSince = withContext(Dispatchers.IO) {
             ListeningStats.allMonths().firstOrNull()?.let {
                 "%02d/%02d".format(Locale.ROOT, it.monthValue, it.year % 100)
+            }
+        }
+        ListeningStats.revision.drop(1).collectLatest {
+            delay(SETTLE_MILLIS)
+            memberSince = withContext(Dispatchers.IO) {
+                ListeningStats.allMonths().firstOrNull()?.let {
+                    "%02d/%02d".format(Locale.ROOT, it.monthValue, it.year % 100)
+                }
             }
         }
     }
@@ -100,8 +112,8 @@ fun rememberReplayState(active: Boolean, pageOpen: Boolean): Pair<ReplayState, (
         // with the Replay closed. `collectLatest` gives the debounce for free —
         // a burst of lookups cancels each pending delay and only the last one
         // gets as far as a rebuild.
-        // So do other devices' months, when a sync brings newer ones down.
-        merge(ArtistFacts.revision.drop(1), ListeningStats.peerRevision.drop(1)).collectLatest {
+        // So do local flushes, account switches, and other devices' synced months.
+        merge(ArtistFacts.revision.drop(1), ListeningStats.revision.drop(1)).collectLatest {
             delay(SETTLE_MILLIS)
             summary = ListeningStats.summary(period)
         }

@@ -317,10 +317,15 @@ fun FrostedTopBar(
             // The accessory takes everything from the leading gutter up to the
             // actions, which keep their own width at the trailing end.
             val edge = if (useFloatingChrome) BAR_GUTTER else 4.dp
+            val accessoryStart = if (onBack != null) {
+                edge + (if (useFloatingChrome) TOP_CONTROL_SIZE else 48.dp) + ACCESSORY_GAP
+            } else {
+                edge
+            }
             Row(
                 modifier = Modifier
                     .align(Alignment.CenterEnd)
-                    .then(if (accessory != null) Modifier.fillMaxWidth().padding(start = edge) else Modifier)
+                    .then(if (accessory != null) Modifier.fillMaxWidth().padding(start = accessoryStart) else Modifier)
                     // The page's gutter (the navbar keeps Apple's wider one);
                     // the pill's inset below is internal padding around the
                     // icons, not extra margin.
@@ -424,7 +429,12 @@ private fun ActionsRow(modifier: Modifier, content: @Composable () -> Unit) {
         val target = TOP_CONTROL_SIZE.roundToPx()
         val gap = ACTION_GAP.toPx()
         val gaps = placeables.mapIndexed { index, placeable ->
-            if (index == 0) 0 else (gap * (placeable.width.toFloat() / target).coerceIn(0f, 1f)).roundToInt()
+            val prevWidth = placeables.take(index).maxOfOrNull { it.width } ?: 0
+            if (prevWidth == 0) {
+                0
+            } else {
+                (gap * (minOf(prevWidth, placeable.width).toFloat() / target).coerceIn(0f, 1f)).roundToInt()
+            }
         }
         val width = placeables.sumOf { it.width } + gaps.sum()
         val height = placeables.maxOfOrNull { it.height } ?: 0

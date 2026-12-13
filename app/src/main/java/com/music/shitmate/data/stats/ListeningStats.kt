@@ -58,7 +58,18 @@ import java.util.Locale
  */
 object ListeningStats {
 
+    private lateinit var filesRoot: File
+    private lateinit var accountsRoot: File
     private lateinit var directory: File
+    private var currentEmail: String? = null
+    private var currentScope: String = ListeningAccountScope.ANONYMOUS_KEY
+
+    /**
+     * Called on the I/O writer whenever a local month bucket is written to disk,
+     * with the normalized account email that owns it.
+     */
+    @Volatile
+    var onLocalWrite: ((String?) -> Unit)? = null
 
     private val json = Json {
         ignoreUnknownKeys = true
@@ -109,18 +120,82 @@ object ListeningStats {
         val summary: ReplaySummary,
     )
 
-    fun init(context: Context) {
-        directory = File(context.filesDir, DIRECTORY)
+    fun init(context: Context, accountEmail: String? = null) {
+        initForDir(context.filesDir, accountEmail)
+    }
+
+    internal fun initForDir(filesDir: File, accountEmail: String? = null) {
+        val normalized = ListeningAccountScope.normalizeEmail(accountEmail)
+        val scope = ListeningAccountScope.keyFor(normalized)
+        synchronized(lock) {
+            filesRoot = filesDir
+            accountsRoot = File(filesRoot, ACCOUNTS_DIRECTORY)
+            currentEmail = normalized
+            currentScope = scope
+            directory = File(accountsRoot, scope)
+            migrateLegacyLocked(normalized)
+        }
         // Other devices' months, added in by [summary]; see PeerListening.
-        PeerListening.init(context)
+        PeerListening.initForDir(filesDir, normalized)
         // Opening a month means reading and parsing it, and the first thing to
         // ask for one is the playback sampler — on the main thread, a few
         // seconds into the first track. Done here instead, it has happened long
         // before anything is playing.
-        writer.launch { synchronized(lock) { bucketFor(YearMonth.now()) } }
+        writer.launch {
+            synchronized(lock) {
+                if (ready && currentScope == scope) bucketFor(YearMonth.now())
+            }
+        }
     }
 
-    private val ready: Boolean get() = this::directory.isInitialized
+    /**
+     * Switches active local + peer Replay storage to [accountEmail]'s Gmail
+     * scope (or anonymous local storage when signed out). Any dirty samples
+     * in the previously open bucket are flushed to the previous account's
+     * directory before switching.
+     */
+    fun setAccount(accountEmail: String?) {
+        if (!ready) return
+        val normalized = ListeningAccountScope.normalizeEmail(accountEmail)
+        val nextScope = ListeningAccountScope.keyFor(normalized)
+        var pendingOld: PendingWrite? = null
+        synchronized(lock) {
+            if (nextScope == currentScope) {
+                currentEmail = normalized
+                return
+            }
+            if (dirty) {
+                open?.let { bucket ->
+                    dirty = false
+                    pendingOld = PendingWrite(directory, currentEmail, bucket.key, bucket.snapshot())
+                }
+            }
+            open = null
+            dirty = false
+            cached = null
+            version++
+            currentEmail = normalized
+            currentScope = nextScope
+            directory = File(accountsRoot, nextScope)
+            claimUnclaimedLegacyLocked(normalized)
+            PeerListening.setAccount(normalized)
+        }
+        pendingOld?.let { old ->
+            writer.launch { write(old) }
+        }
+        _revision.value++
+        _peerRevision.value++
+        writer.launch {
+            synchronized(lock) {
+                if (ready && currentScope == nextScope) bucketFor(YearMonth.now())
+            }
+        }
+    }
+
+    /** Active normalized Gmail scope, or null when anonymous. */
+    fun activeAccountEmail(): String? = synchronized(lock) { currentEmail }
+
+    private val ready: Boolean get() = this::directory.isInitialized && this::accountsRoot.isInitialized
 
     // ── Writing ─────────────────────────────────────────────────────────────
 
@@ -248,23 +323,30 @@ object ListeningStats {
      * losing a few seconds of, and a music player has better uses for its disk
      * than re-serialising a month every time a track ticks over.
      */
+    private data class PendingWrite(
+        val dir: File,
+        val accountEmail: String?,
+        val key: String,
+        val snapshot: StoredBucket,
+    )
+
     fun flush() {
-        pending()?.let { (key, snapshot) -> writer.launch { write(key, snapshot) } }
+        pending()?.let { pendingWrite -> writer.launch { write(pendingWrite) } }
     }
 
     /** As [flush], for a caller that is about to read back what it wrote. */
     private suspend fun flushAndAwait() {
-        pending()?.let { (key, snapshot) -> writer.launch { write(key, snapshot) }.join() }
+        pending()?.let { pendingWrite -> writer.launch { write(pendingWrite) }.join() }
     }
 
     /** The open month as bytes-to-be, or null when nothing has changed. */
-    private fun pending(): Pair<String, StoredBucket>? {
+    private fun pending(): PendingWrite? {
         if (!ready) return null
         return synchronized(lock) {
             if (!dirty) return null
             val bucket = open ?: return null
             dirty = false
-            bucket.key to bucket.snapshot()
+            PendingWrite(directory, currentEmail, bucket.key, bucket.snapshot())
         }
     }
 
@@ -280,11 +362,12 @@ object ListeningStats {
      * Written aside and renamed, so a kill mid-write leaves the previous
      * month rather than a truncated one.
      */
-    private suspend fun write(key: String, snapshot: StoredBucket) = writeLock.withLock {
+    private suspend fun write(pendingWrite: PendingWrite) = writeLock.withLock {
+        val (targetDir, scopeEmail, key, snapshot) = pendingWrite
         runCatching {
-            directory.mkdirs()
-            val file = File(directory, "$key.json")
-            val temporary = File(directory, "$key.json.tmp")
+            targetDir.mkdirs()
+            val file = File(targetDir, "$key.json")
+            val temporary = File(targetDir, "$key.json.tmp")
             temporary.writeText(json.encodeToString(StoredBucket.serializer(), snapshot))
             if (!temporary.renameTo(file)) {
                 // renameTo will not replace on some filesystems; the delete is
@@ -292,6 +375,9 @@ object ListeningStats {
                 if (file.delete() && temporary.renameTo(file)) Unit else temporary.delete()
             }
             version++
+            _revision.value++
+        }.onSuccess {
+            onLocalWrite?.invoke(scopeEmail)
         }.onFailure { Log.w(TAG, "Could not write listening bucket $key", it) }
     }
 
@@ -302,8 +388,8 @@ object ListeningStats {
         // The month rolled over mid-session. Whatever the last one still held
         // has to reach disk before it is dropped on the floor.
         open?.let { previous ->
-            val stale = previous.snapshot()
-            writer.launch { write(previous.key, stale) }
+            val stale = PendingWrite(directory, currentEmail, previous.key, previous.snapshot())
+            writer.launch { write(stale) }
         }
         val loaded = read(key) ?: StoredBucket(month = key)
         return OpenBucket.of(key, loaded).also {
@@ -422,7 +508,11 @@ object ListeningStats {
     /** Every month with a file, oldest first. */
     fun months(): List<YearMonth> {
         if (!ready) return emptyList()
-        val files = directory.listFiles() ?: return emptyList()
+        return monthsIn(directory)
+    }
+
+    private fun monthsIn(dir: File): List<YearMonth> {
+        val files = dir.listFiles() ?: return emptyList()
         return files.mapNotNull { file ->
             file.name.removeSuffix(".json").takeIf { it != file.name }
                 ?.let { runCatching { YearMonth.parse(it) }.getOrNull() }
@@ -440,10 +530,12 @@ object ListeningStats {
      * Another device's months have been downloaded or dropped: the summary
      * held is no longer the answer. See [PeerListening].
      */
-    fun peersChanged() {
+    fun peersChanged(accountEmail: String? = null) {
+        if (accountEmail != null && ListeningAccountScope.keyFor(accountEmail) != currentScope) return
         version++
         cached = null
         _peerRevision.value++
+        _revision.value++
     }
 
     private val _peerRevision = MutableStateFlow(0)
@@ -451,12 +543,80 @@ object ListeningStats {
     /** Bumped by [peersChanged], for a page that should redraw when it does. */
     val peerRevision: StateFlow<Int> = _peerRevision.asStateFlow()
 
-    private fun read(key: String): StoredBucket? {
-        val file = File(directory, "$key.json")
+    private val _revision = MutableStateFlow(0)
+
+    /** Bumped on every local flush, peer change, import, or account switch. */
+    val revision: StateFlow<Int> = _revision.asStateFlow()
+
+    private fun read(key: String, dir: File = directory): StoredBucket? {
+        val file = File(dir, "$key.json")
         if (!file.exists()) return null
         return runCatching { json.decodeFromString(StoredBucket.serializer(), file.readText()) }
             .onFailure { Log.w(TAG, "Discarding unreadable listening bucket $key", it) }
             .getOrNull()
+    }
+
+    private fun dirFor(accountEmail: String?): File =
+        File(accountsRoot, ListeningAccountScope.keyFor(accountEmail))
+
+    /**
+     * Moves pre-scoping listening json files into the initial account
+     * (or into `anonymous` marked unclaimed if no account is signed in yet).
+     */
+    private fun migrateLegacyLocked(initialEmail: String?) {
+        val marker = File(accountsRoot, LEGACY_MIGRATED_MARKER)
+        if (marker.exists()) return
+        val legacyDir = File(filesRoot, DIRECTORY)
+        val legacyFiles = legacyDir.listFiles()?.filter { it.isFile && it.name.endsWith(".json") }.orEmpty()
+        if (legacyFiles.isNotEmpty()) {
+            val targetScope = ListeningAccountScope.keyFor(initialEmail)
+            val targetDir = File(accountsRoot, targetScope)
+            val targetHasFiles = targetDir.listFiles()?.any { it.isFile && it.name.endsWith(".json") } == true
+            if (!targetHasFiles) {
+                targetDir.mkdirs()
+                legacyFiles.forEach { file ->
+                    val dest = File(targetDir, file.name)
+                    if (!dest.exists() && !file.renameTo(dest)) {
+                        file.copyTo(dest, overwrite = true)
+                        file.delete()
+                    }
+                }
+                if (initialEmail == null) {
+                    accountsRoot.mkdirs()
+                    runCatching { File(accountsRoot, LEGACY_UNCLAIMED_MARKER).writeText("1") }
+                }
+            }
+        }
+        accountsRoot.mkdirs()
+        runCatching { marker.writeText("1") }
+    }
+
+    /**
+     * If legacy listening was parked under `anonymous` while the user was
+     * signed out during upgrade, the very first Gmail account signed into
+     * claims it once (if that account has no local files yet).
+     */
+    private fun claimUnclaimedLegacyLocked(normalizedEmail: String?) {
+        if (normalizedEmail == null) return
+        val unclaimed = File(accountsRoot, LEGACY_UNCLAIMED_MARKER)
+        if (!unclaimed.exists()) return
+        val anonDir = File(accountsRoot, ListeningAccountScope.ANONYMOUS_KEY)
+        val targetDir = File(accountsRoot, ListeningAccountScope.keyFor(normalizedEmail))
+        val targetHasFiles = targetDir.listFiles()?.any { it.isFile && it.name.endsWith(".json") } == true
+        if (!targetHasFiles) {
+            val anonFiles = anonDir.listFiles()?.filter { it.isFile && it.name.endsWith(".json") }.orEmpty()
+            if (anonFiles.isNotEmpty()) {
+                targetDir.mkdirs()
+                anonFiles.forEach { file ->
+                    val dest = File(targetDir, file.name)
+                    if (!dest.exists() && !file.renameTo(dest)) {
+                        file.copyTo(dest, overwrite = true)
+                        file.delete()
+                    }
+                }
+            }
+        }
+        unclaimed.delete()
     }
 
     // ── Housekeeping ────────────────────────────────────────────────────────
@@ -517,15 +677,28 @@ object ListeningStats {
 
     // ── Backup ──────────────────────────────────────────────────────────────
 
-    /** Every bucket, for [Backup]. */
+    /** Every bucket for the active account, for [Backup]. */
     suspend fun exportAll(): List<StoredBucket> {
         if (!ready) return emptyList()
         flushAndAwait()
+        writeLock.withLock { }
         return months().mapNotNull { read(it.toString()) }
     }
 
+    /** Every bucket belonging to [accountEmail]. */
+    suspend fun exportAllFor(accountEmail: String?): List<StoredBucket> {
+        if (!ready) return emptyList()
+        val targetScope = ListeningAccountScope.keyFor(accountEmail)
+        if (targetScope == currentScope) {
+            flushAndAwait()
+        }
+        writeLock.withLock { }
+        val targetDir = dirFor(accountEmail)
+        return monthsIn(targetDir).mapNotNull { read(it.toString(), targetDir) }
+    }
+
     /**
-     * Replaces everything held with [buckets].
+     * Replaces everything held for the active account with [buckets].
      *
      * A replace rather than a merge, and deliberately so: an import is a restore
      * onto a new device, and two copies of the same month added together would
@@ -533,21 +706,34 @@ object ListeningStats {
      */
     fun importAll(buckets: List<StoredBucket>) {
         if (!ready) return
+        importAllFor(currentEmail, buckets)
+    }
+
+    /** Replaces everything held for [accountEmail] with [buckets]. */
+    fun importAllFor(accountEmail: String?, buckets: List<StoredBucket>) {
+        if (!ready) return
+        val targetScope = ListeningAccountScope.keyFor(accountEmail)
+        val targetDir = dirFor(accountEmail)
         synchronized(lock) {
-            open = null
-            dirty = false
-            directory.listFiles()?.forEach { it.delete() }
-            directory.mkdirs()
-            version++
-            cached = null
+            if (targetScope == currentScope) {
+                open = null
+                dirty = false
+                cached = null
+                version++
+            }
+            targetDir.listFiles()?.forEach { it.delete() }
+            targetDir.mkdirs()
             buckets.forEach { bucket ->
                 val key = runCatching { YearMonth.parse(bucket.month).toString() }.getOrNull()
                     ?: return@forEach
                 runCatching {
-                    File(directory, "$key.json")
+                    File(targetDir, "$key.json")
                         .writeText(json.encodeToString(StoredBucket.serializer(), bucket))
                 }.onFailure { Log.w(TAG, "Could not import bucket $key", it) }
             }
+        }
+        if (targetScope == currentScope) {
+            _revision.value++
         }
     }
 
@@ -957,6 +1143,9 @@ object ListeningStats {
 
     private const val TAG = "ShitMateListening"
     private const val DIRECTORY = "listening"
+    private const val ACCOUNTS_DIRECTORY = "listening-accounts"
+    private const val LEGACY_MIGRATED_MARKER = ".legacy_migrated"
+    private const val LEGACY_UNCLAIMED_MARKER = ".legacy_unclaimed"
 
     /** How far down the artist chart a page opening will send lookups for. */
     private const val ARTISTS_TO_RESOLVE = 15

@@ -6,6 +6,7 @@ import com.music.shitmate.data.settings.AppSettings
 import com.music.shitmate.data.settings.SearchHistory
 import com.music.shitmate.data.stats.Backup
 import com.music.shitmate.data.stats.BucketMath
+import com.music.shitmate.data.stats.ListeningAccountScope
 import com.music.shitmate.data.stats.ListeningStats
 import com.music.shitmate.data.stats.PeerListening
 import com.music.shitmate.data.stats.StoredBucket
@@ -129,7 +130,8 @@ object ReplaySync {
     private const val KIND_REPLAY = "replay"
     private const val DEVICE_ID = "deviceId"
     private const val MONTH = "month"
-    private const val SYNCED_DIR = "listening-synced"
+    private const val LEGACY_SYNCED_DIR = "listening-synced"
+    private const val SYNCED_ACCOUNTS_DIR = "listening-synced-accounts"
 
     private val json = Json {
         ignoreUnknownKeys = true
@@ -195,17 +197,20 @@ object ReplaySync {
     // ---- Sync ---------------------------------------------------------------
 
     /**
-     * One sync. With [push], this device's changed months and its manifest go
-     * up first; then every other device's changed months come down.
+     * One sync for [accountEmail]. With [push], this device's changed months
+     * and its manifest go up first (only when anything changed); then every
+     * other device's changed months come down.
      */
     suspend fun sync(
         context: Context,
         token: String,
+        accountEmail: String?,
         identity: DeviceIdentity,
         push: Boolean,
         onStep: (Step) -> Unit,
     ): Report = withContext(Dispatchers.IO) {
         onStep(Step.Preparing)
+        migrateLegacySynced(context, accountEmail)
         var me = identity
         val deviceId = me.deviceId ?: error("Choose this phone's device first")
         var listing = Listing(DriveApi.listAll(token))
@@ -218,28 +223,32 @@ object ReplaySync {
         val ownManifestFile = listing.manifests[deviceId]
         val ownManifest = ownManifestFile?.let { runCatching { readManifest(token, it) }.getOrNull() }
         if (SyncPlanner.supersededBy(me, ownManifest, ownManifestFile?.modifiedAt)) {
-            val unsynced = ListeningStats.exportAll().mapNotNull { month ->
-                val before = synced(context, month.month)
+            val unsynced = ListeningStats.exportAllFor(accountEmail).mapNotNull { month ->
+                val before = synced(context, accountEmail, month.month)
                 val left = if (before != null) BucketMath.minus(month, before) else month
                 left.takeUnless(BucketMath::isEmpty)
             }
-            ListeningStats.importAll(unsynced)
-            clearSynced(context)
+            ListeningStats.importAllFor(accountEmail, unsynced)
+            clearSynced(context, accountEmail)
             val name = "${me.deviceName.ifBlank { DriveBackup.deviceName() }} (2)"
             me = me.copy(deviceId = UUID.randomUUID().toString(), deviceName = name, adoptedManifestAt = null)
             forkedTo = name
         }
         val myId = me.deviceId!!
+        val currentManifestFile = listing.manifests[myId]
+        val currentManifest = if (myId == deviceId) ownManifest else {
+            currentManifestFile?.let { runCatching { readManifest(token, it) }.getOrNull() }
+        }
 
         var uploaded = 0
         if (push) {
-            val own = ListeningStats.exportAll()
+            val own = ListeningStats.exportAllFor(accountEmail)
             val bytes = own.associate { it.month to BucketMath.canonicalBytes(it) }
             val hashes = bytes.mapValues { BucketMath.hash(it.value) }
             val remoteOwn = listing.months[myId].orEmpty()
             val plan = SyncPlanner.push(
                 local = hashes,
-                synced = hashes.keys.mapNotNull { m -> syncedHash(context, m)?.let { m to it } }.toMap(),
+                synced = hashes.keys.mapNotNull { m -> syncedHash(context, accountEmail, m)?.let { m to it } }.toMap(),
                 remote = remoteOwn.keys,
             )
             plan.upload.forEachIndexed { index, month ->
@@ -251,38 +260,50 @@ object ReplaySync {
                     properties = mapOf(KIND to KIND_REPLAY, DEVICE_ID to myId, MONTH to month),
                     existingId = remoteOwn[month]?.id,
                 )
-                writeSynced(context, month, bytes.getValue(month))
+                writeSynced(context, accountEmail, month, bytes.getValue(month))
                 uploaded++
             }
             plan.delete.forEach { month ->
                 remoteOwn[month]?.let { DriveApi.delete(token, it.id) }
-                File(syncedDir(context), "$month.json").delete()
+                File(syncedDir(context, accountEmail), "$month.json").delete()
             }
-            // Last, so a peer never reads a month list ahead of its months.
-            onStep(Step.Uploading(plan.upload.size, plan.upload.size))
-            val manifest = DeviceManifest(
-                deviceId = myId,
-                name = me.deviceName,
-                ownerInstall = me.installId,
-                updatedAt = System.currentTimeMillis(),
-                versionName = BuildConfig.VERSION_NAME,
-                months = hashes,
-                settings = AppSettings.exportPrefs().mapNotNull { (k, v) -> Backup.PrefValue.of(v)?.let { k to it } }.toMap(),
-            )
-            val written = DriveApi.put(
-                token = token,
-                name = "device-$myId.json.gz",
-                bytes = gzip(json.encodeToString(DeviceManifest.serializer(), manifest).toByteArray()),
-                properties = mapOf(KIND to KIND_DEVICE, DEVICE_ID to myId),
-                existingId = listing.manifests[myId]?.id,
-            )
-            // This install now owns the manifest outright.
-            me = me.copy(adoptedManifestAt = written.modifiedAt)
-            listing = Listing(DriveApi.listAll(token))
+            val exportedSettings = AppSettings.exportPrefs()
+                .mapNotNull { (k, v) -> Backup.PrefValue.of(v)?.let { k to it } }
+                .toMap()
+            val manifestNeedsWrite = plan.upload.isNotEmpty() ||
+                plan.delete.isNotEmpty() ||
+                currentManifest == null ||
+                currentManifest.name != me.deviceName ||
+                currentManifest.ownerInstall != me.installId ||
+                currentManifest.months != hashes ||
+                currentManifest.settings != exportedSettings
+            if (manifestNeedsWrite) {
+                // Last, so a peer never reads a month list ahead of its months.
+                onStep(Step.Uploading(plan.upload.size, plan.upload.size))
+                val manifest = DeviceManifest(
+                    deviceId = myId,
+                    name = me.deviceName,
+                    ownerInstall = me.installId,
+                    updatedAt = System.currentTimeMillis(),
+                    versionName = BuildConfig.VERSION_NAME,
+                    months = hashes,
+                    settings = exportedSettings,
+                )
+                val written = DriveApi.put(
+                    token = token,
+                    name = "device-$myId.json.gz",
+                    bytes = gzip(json.encodeToString(DeviceManifest.serializer(), manifest).toByteArray()),
+                    properties = mapOf(KIND to KIND_DEVICE, DEVICE_ID to myId),
+                    existingId = currentManifestFile?.id,
+                )
+                // This install now owns the manifest outright.
+                me = me.copy(adoptedManifestAt = written.modifiedAt)
+                listing = Listing(DriveApi.listAll(token))
+            }
         }
 
         val devices = devicesOf(token, listing)
-        val downloaded = pull(context, token, listing, devices, myId, onStep)
+        val downloaded = pull(context, token, accountEmail, listing, devices, myId, onStep)
         Report(identity = me, uploaded = uploaded, downloaded = downloaded, devices = devices, forkedTo = forkedTo)
     }
 
@@ -290,6 +311,7 @@ object ReplaySync {
     private suspend fun pull(
         context: Context,
         token: String,
+        accountEmail: String?,
         listing: Listing,
         devices: List<RemoteDevice>,
         myId: String,
@@ -297,10 +319,10 @@ object ReplaySync {
     ): Int {
         var downloaded = 0
         var changed = false
-        val held = PeerListening.peers().associateBy { it.deviceId }
+        val held = PeerListening.peersFor(accountEmail).associateBy { it.deviceId }
         // Gone from Drive, or now this phone's own partition.
         held.keys.filter { id -> id == myId || devices.none { it.deviceId == id } }.forEach {
-            PeerListening.removeDevice(it)
+            PeerListening.removeDeviceFor(accountEmail, it)
             changed = true
         }
         devices.filter { it.deviceId != myId }.forEach { device ->
@@ -310,7 +332,7 @@ object ReplaySync {
                 remoteMd5 = files.mapValues { it.value.md5 },
                 held = held[device.deviceId]?.months.orEmpty(),
             )
-            PeerListening.touch(device.deviceId, device.name, device.updatedAt)
+            PeerListening.touchFor(accountEmail, device.deviceId, device.name, device.updatedAt)
             plan.download.forEachIndexed { index, month ->
                 onStep(Step.Downloading(device.name, index, plan.download.size))
                 val file = files.getValue(month)
@@ -318,17 +340,25 @@ object ReplaySync {
                 // Parsed before it is kept: a month this build can't read is
                 // left out rather than breaking the Replay it would be added to.
                 if (runCatching { BucketMath.decode(bytes) }.isSuccess) {
-                    PeerListening.putMonth(device.deviceId, device.name, device.updatedAt, month, bytes, file.md5.orEmpty())
+                    PeerListening.putMonthFor(
+                        accountEmail,
+                        device.deviceId,
+                        device.name,
+                        device.updatedAt,
+                        month,
+                        bytes,
+                        file.md5.orEmpty(),
+                    )
                     downloaded++
                     changed = true
                 }
             }
             plan.drop.forEach {
-                PeerListening.removeMonth(device.deviceId, it)
+                PeerListening.removeMonthFor(accountEmail, device.deviceId, it)
                 changed = true
             }
         }
-        if (changed) ListeningStats.peersChanged()
+        if (changed) ListeningStats.peersChanged(accountEmail)
         return downloaded
     }
 
@@ -347,11 +377,13 @@ object ReplaySync {
     suspend fun restoreAs(
         context: Context,
         token: String,
+        accountEmail: String?,
         identity: DeviceIdentity,
         device: RemoteDevice,
         keepLocal: Boolean,
         onStep: (Step) -> Unit,
     ): Pair<DeviceIdentity, Backup.Summary> = withContext(Dispatchers.IO) {
+        migrateLegacySynced(context, accountEmail)
         val listing = Listing(DriveApi.listAll(token))
         val manifestFile = listing.manifests[device.deviceId] ?: error("That device is no longer in Google Drive")
         val manifest = readManifest(token, manifestFile)
@@ -365,7 +397,7 @@ object ReplaySync {
         }.toMap()
         onStep(Step.Restoring)
 
-        val local = if (keepLocal) ListeningStats.exportAll().associateBy { it.month } else emptyMap()
+        val local = if (keepLocal) ListeningStats.exportAllFor(accountEmail).associateBy { it.month } else emptyMap()
         val combined: List<StoredBucket> = (remote.keys + local.keys).sorted().map { month ->
             val a = remote[month]
             val b = local[month]
@@ -380,16 +412,18 @@ object ReplaySync {
                 else -> a ?: b!!
             }
         }
-        ListeningStats.importAll(combined)
+        ListeningStats.importAllFor(accountEmail, combined)
         AppSettings.importPrefs(manifest.settings.mapValues { it.value.decoded() })
         SearchHistory.reload()
 
         // What is in Drive for this partition is exactly what came down, so
         // the next sync uploads only what this phone adds to it.
-        clearSynced(context)
-        remote.forEach { (month, bucket) -> writeSynced(context, month, BucketMath.canonicalBytes(bucket)) }
-        PeerListening.removeDevice(device.deviceId)
-        ListeningStats.peersChanged()
+        clearSynced(context, accountEmail)
+        remote.forEach { (month, bucket) ->
+            writeSynced(context, accountEmail, month, BucketMath.canonicalBytes(bucket))
+        }
+        PeerListening.removeDeviceFor(accountEmail, device.deviceId)
+        ListeningStats.peersChanged(accountEmail)
 
         val adopted = identity.copy(
             deviceId = device.deviceId,
@@ -405,35 +439,59 @@ object ReplaySync {
     }
 
     /** Deletes [device]'s files from Drive, so its listening leaves every Replay. */
-    suspend fun remove(token: String, device: RemoteDevice) {
+    suspend fun remove(token: String, accountEmail: String?, device: RemoteDevice) {
         val listing = Listing(DriveApi.listAll(token))
         listing.months[device.deviceId].orEmpty().values.forEach { DriveApi.delete(token, it.id) }
         listing.manifests[device.deviceId]?.let { DriveApi.delete(token, it.id) }
-        PeerListening.removeDevice(device.deviceId)
-        ListeningStats.peersChanged()
+        PeerListening.removeDeviceFor(accountEmail, device.deviceId)
+        ListeningStats.peersChanged(accountEmail)
     }
 
-    /** Forgets what was last uploaded: a new partition starts from nothing. */
-    fun clearSynced(context: Context) {
-        syncedDir(context).deleteRecursively()
+    /** Forgets what was last uploaded for [accountEmail]: a new partition starts from nothing. */
+    fun clearSynced(context: Context, accountEmail: String?) {
+        syncedDir(context, accountEmail).deleteRecursively()
     }
 
-    /** Whether this phone has uploaded any listening as its current device. */
-    fun hasSynced(context: Context): Boolean = syncedDir(context).listFiles()?.isNotEmpty() == true
+    /** Whether this phone has uploaded any listening as its current device for [accountEmail]. */
+    fun hasSynced(context: Context, accountEmail: String?): Boolean =
+        syncedDir(context, accountEmail).listFiles()?.isNotEmpty() == true
 
     // ---- Last-uploaded copies ----------------------------------------------
 
-    private fun syncedDir(context: Context) = File(context.filesDir, SYNCED_DIR)
+    private fun syncedDir(context: Context, accountEmail: String?) =
+        File(File(context.filesDir, SYNCED_ACCOUNTS_DIR), ListeningAccountScope.keyFor(accountEmail))
 
-    private fun synced(context: Context, month: String): StoredBucket? =
-        File(syncedDir(context), "$month.json").takeIf { it.exists() }
+    private fun migrateLegacySynced(context: Context, accountEmail: String?) {
+        if (ListeningAccountScope.normalizeEmail(accountEmail) == null) return
+        val legacy = File(context.filesDir, LEGACY_SYNCED_DIR)
+        if (!legacy.exists()) return
+        val target = syncedDir(context, accountEmail)
+        if (target.listFiles()?.isNotEmpty() != true) {
+            val files = legacy.listFiles()?.filter { it.isFile && it.name.endsWith(".json") }.orEmpty()
+            if (files.isNotEmpty()) {
+                target.mkdirs()
+                files.forEach { file ->
+                    val dest = File(target, file.name)
+                    if (!dest.exists() && !file.renameTo(dest)) {
+                        file.copyTo(dest, overwrite = true)
+                        file.delete()
+                    }
+                }
+            }
+        }
+        if (legacy.listFiles().isNullOrEmpty()) legacy.delete()
+    }
+
+    private fun synced(context: Context, accountEmail: String?, month: String): StoredBucket? =
+        File(syncedDir(context, accountEmail), "$month.json").takeIf { it.exists() }
             ?.let { runCatching { BucketMath.decode(it.readBytes()) }.getOrNull() }
 
-    private fun syncedHash(context: Context, month: String): String? =
-        File(syncedDir(context), "$month.json").takeIf { it.exists() }?.let { BucketMath.hash(it.readBytes()) }
+    private fun syncedHash(context: Context, accountEmail: String?, month: String): String? =
+        File(syncedDir(context, accountEmail), "$month.json").takeIf { it.exists() }
+            ?.let { BucketMath.hash(it.readBytes()) }
 
-    private fun writeSynced(context: Context, month: String, bytes: ByteArray) {
-        val dir = syncedDir(context).apply { mkdirs() }
+    private fun writeSynced(context: Context, accountEmail: String?, month: String, bytes: ByteArray) {
+        val dir = syncedDir(context, accountEmail).apply { mkdirs() }
         val temporary = File(dir, "$month.json.tmp")
         temporary.writeBytes(bytes)
         val file = File(dir, "$month.json")

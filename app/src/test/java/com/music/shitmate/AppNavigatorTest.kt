@@ -127,4 +127,20 @@ class AppNavigatorTest {
         assertTrue(navigator.pop())
         assertTrue(navigator.visibleRoute() is AppRoute.LibraryShowAll)
     }
+
+    @Test
+    fun searchDoesNotDuplicateAndUnwindsReleasesThenReturnsToPreviousScreen() {
+        navigator.push(AppRoute.Search)
+        navigator.push(AppRoute.Search)
+        assertEquals(listOf(AppRoute.Search), navigator.entries.map { it.route })
+
+        releases += "album-from-search"
+        assertNull(navigator.visibleRoute())
+        assertTrue(navigator.pop())
+        assertEquals(AppRoute.Search, navigator.visibleRoute())
+
+        assertTrue(navigator.pop())
+        assertNull(navigator.visibleRoute())
+        assertTrue(navigator.entries.isEmpty())
+    }
 }
