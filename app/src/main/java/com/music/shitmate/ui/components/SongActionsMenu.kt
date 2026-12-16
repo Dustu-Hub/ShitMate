@@ -119,10 +119,12 @@ fun SongActionsMenu(
     onToggleLike: () -> Unit,
     onToggleDislike: () -> Unit,
     onAddToPlaylist: () -> Unit,
+    onAddToDownloadCollection: (() -> Unit)? = null,
     onOpenAlbum: (String) -> Unit,
     onOpenArtist: (String) -> Unit,
     modifier: Modifier = Modifier,
     onRemoveFromPlaylist: (() -> Unit)? = null,
+    removeFromPlaylistLabel: String? = null,
     /**
      * Takes this track out of the song cache. Null hides the row — the caller
      * passes one only while the cache actually holds some of it.
@@ -293,7 +295,7 @@ fun SongActionsMenu(
         // playlist's answer there, not YouTube's, and neither needs an account.
         // Remove stands without an account too: a playlist imported onto
         // this device is the user's to edit while signed out.
-        if (canRate || onRemoveFromPlaylist != null) {
+        if (canRate || onAddToDownloadCollection != null || onRemoveFromPlaylist != null) {
             if (startsGroup()) IosMenuSeparator()
             if (canRate) {
                 ActionRow(
@@ -303,10 +305,18 @@ fun SongActionsMenu(
                     onClick = onAddToPlaylist,
                 )
             }
+            onAddToDownloadCollection?.let { addToDownloads ->
+                ActionRow(
+                    icon = SfIcons.AddToPlaylist,
+                    label = stringResource(R.string.add_to_album_or_playlist),
+                    accent = palette.accent,
+                    onClick = addToDownloads,
+                )
+            }
             onRemoveFromPlaylist?.let {
                 ActionRow(
                     icon = SfIcons.RemoveFromPlaylist,
-                    label = stringResource(R.string.remove_from_playlist),
+                    label = removeFromPlaylistLabel ?: stringResource(R.string.remove_from_playlist),
                     accent = palette.accent,
                     onClick = it,
                 )

@@ -1242,14 +1242,64 @@ object InnertubeParser {
             ?: return null
         val name = header.o("accountName").runs()
         if (name.isBlank()) return null
-        val email = header.o("email").runs()
-            .ifBlank { header.o("email").s("simpleText").orEmpty() }
-            .ifBlank { header.o("channelHandle").runs() }
+        val email = parseGoogleEmail(header)
+            ?: header.o("email").runs()
+                .ifBlank { header.o("email").s("simpleText").orEmpty() }
+                .ifBlank { header.o("channelHandle").runs() }
         return Account(
             name = name,
             email = email,
             thumbnailUrl = header.o("accountPhoto").a("thumbnails").best(),
         )
+    }
+
+    /**
+     * Extracts the normalized Google account email (never an `@handle`) from
+     * an `account_menu`, `accounts_list`, or `getAccountSwitcherEndpoint` tree.
+     */
+    fun parseGoogleEmail(root: JsonElement): String? {
+        val renderers = listOf(
+            "activeAccountHeaderRenderer",
+            "googleAccountHeaderRenderer",
+            "accountItemSectionHeaderRenderer",
+            "accountItem",
+        )
+        for (rendererName in renderers) {
+            for (renderer in collectRenderers(root, rendererName)) {
+                emailCandidate(renderer["email"])?.let { return it }
+                emailCandidate(renderer["title"])?.let { return it }
+                emailCandidate(renderer["accountByline"])?.let { return it }
+            }
+        }
+        return findEmailByKey(root)
+    }
+
+    private fun findEmailByKey(element: JsonElement?): String? = when (element) {
+        is JsonObject -> {
+            emailCandidate(element["email"])
+                ?: element.values.firstNotNullOfOrNull { findEmailByKey(it) }
+        }
+        is JsonArray -> element.firstNotNullOfOrNull { findEmailByKey(it) }
+        else -> null
+    }
+
+    private fun emailCandidate(element: JsonElement?): String? {
+        if (element == null) return null
+        val raw = when (element) {
+            is JsonPrimitive -> element.contentOrNull
+            is JsonObject -> element.runs()
+                .ifBlank { element.s("simpleText").orEmpty() }
+                .ifBlank { element.s("text").orEmpty() }
+            else -> null
+        } ?: return null
+        val trimmed = raw.trim()
+        if (trimmed.isEmpty() || trimmed.startsWith('@')) return null
+        if (trimmed.any { it.isWhitespace() }) return null
+        val at = trimmed.indexOf('@')
+        if (at <= 0 || at != trimmed.lastIndexOf('@')) return null
+        val domain = trimmed.substring(at + 1)
+        if ('.' !in domain || domain.startsWith('.') || domain.endsWith('.')) return null
+        return trimmed.lowercase(Locale.ROOT)
     }
 
     /**

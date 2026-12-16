@@ -39,6 +39,7 @@ import kotlinx.serialization.json.Json
 import java.io.OutputStream
 import java.io.File
 import java.util.Locale
+import java.util.UUID
 
 /** Where a track is between "not on this device" and "on it". */
 sealed interface DownloadState {
@@ -502,6 +503,74 @@ object Downloads {
         recordCollections { it - id }
     }
 
+    /** Creates a custom downloaded album ([playlist] = false) or playlist ([playlist] = true). */
+    fun createCustomCollection(
+        title: String,
+        playlist: Boolean,
+        initialSongs: List<Song> = emptyList(),
+    ): SavedCollection? {
+        val trimmed = title.trim()
+        if (trimmed.isEmpty()) return null
+        val prefix = if (playlist) "user_pl_" else "user_al_"
+        val id = prefix + UUID.randomUUID().toString().replace("-", "").take(12)
+        val record = SavedCollection(
+            id = id,
+            title = trimmed,
+            subtitle = "",
+            thumbnailUrl = initialSongs.firstNotNullOfOrNull { it.thumbnailUrl?.takeIf(String::isNotBlank) },
+            playlist = playlist,
+            videoIds = initialSongs.map { it.videoId }.distinct(),
+            userCreated = true,
+        )
+        recordCollections { it + (id to record) }
+        return record
+    }
+
+    /** Adds [songs] to every downloaded collection whose id is in [collectionIds]. */
+    fun addSongsToCollections(collectionIds: Collection<String>, songs: List<Song>) {
+        if (collectionIds.isEmpty() || songs.isEmpty()) return
+        val incomingIds = songs.map { it.videoId }.distinct()
+        val firstThumb = songs.firstNotNullOfOrNull { it.thumbnailUrl?.takeIf(String::isNotBlank) }
+        recordCollections { current ->
+            var next = current
+            for (collectionId in collectionIds) {
+                val existing = next[collectionId] ?: continue
+                val mergedIds = (existing.videoIds + incomingIds).distinct()
+                val updated = existing.copy(
+                    thumbnailUrl = existing.thumbnailUrl?.takeIf(String::isNotBlank) ?: firstThumb,
+                    videoIds = mergedIds,
+                )
+                if (updated != existing) {
+                    next = next + (collectionId to updated)
+                }
+            }
+            next
+        }
+    }
+
+    /** Removes [videoId] (and any alias sharing its file URI) from [collectionId] without deleting disk files. */
+    fun removeSongFromCollection(collectionId: String, videoId: String) {
+        val uri = _saved.value[videoId]
+        recordCollections { current ->
+            val existing = current[collectionId] ?: return@recordCollections current
+            val filtered = existing.videoIds.filterNot { id ->
+                id == videoId || (uri != null && _saved.value[id] == uri)
+            }
+            if (filtered.size == existing.videoIds.size) current
+            else current + (collectionId to existing.copy(videoIds = filtered))
+        }
+    }
+
+    /** Renames an existing downloaded collection in place. */
+    fun renameCollection(collectionId: String, title: String) {
+        val trimmed = title.trim()
+        if (trimmed.isEmpty()) return
+        recordCollections { current ->
+            val existing = current[collectionId] ?: return@recordCollections current
+            if (existing.title == trimmed) current else current + (collectionId to existing.copy(title = trimmed))
+        }
+    }
+
     /**
      * Delete every file downloaded for release [id] and drop the record of it.
      *
@@ -612,16 +681,18 @@ object Downloads {
      * listed first, which is not necessarily the id the release named.
      */
     fun collectionsAmong(songs: List<Song>): List<DownloadedCollection> {
-        if (songs.isEmpty() || _collections.value.isEmpty()) return emptyList()
+        val collections = _collections.value
+        if (collections.isEmpty()) return emptyList()
+        if (songs.isEmpty() && collections.values.none { it.userCreated }) return emptyList()
         val byId = songs.associateBy { it.videoId }
         val byUri = songs.mapNotNull { song -> song.localUri?.let { it to song } }.toMap()
         val uris = _saved.value
-        return _collections.value.values
+        return collections.values
             .mapNotNull { record ->
                 val tracks = record.videoIds
                     .mapNotNull { id -> byId[id] ?: uris[id]?.let(byUri::get) }
                     .distinctBy { it.localUri ?: it.videoId }
-                if (tracks.isEmpty()) {
+                if (tracks.isEmpty() && !record.userCreated) {
                     null
                 } else {
                     DownloadedCollection(
@@ -631,6 +702,7 @@ object Downloads {
                         thumbnailUrl = record.thumbnailUrl ?: tracks.firstNotNullOfOrNull { it.thumbnailUrl },
                         playlist = record.playlist,
                         songs = tracks,
+                        userCreated = record.userCreated,
                     )
                 }
             }
@@ -1732,6 +1804,8 @@ data class SavedCollection(
     val playlist: Boolean = false,
     /** In the order the page listed them, which is the order to play them in. */
     val videoIds: List<String> = emptyList(),
+    /** True when explicitly created by the user in Downloads (kept even while empty). */
+    val userCreated: Boolean = false,
 )
 
 /** A [SavedCollection] with its surviving tracks attached, ready to draw. */
@@ -1742,4 +1816,5 @@ data class DownloadedCollection(
     val thumbnailUrl: String?,
     val playlist: Boolean,
     val songs: List<Song>,
+    val userCreated: Boolean = false,
 )

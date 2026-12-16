@@ -154,6 +154,7 @@ object DriveBackup {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
     private val running = Mutex()
     private val consentDismissedThisSession = ConcurrentHashMap.newKeySet<String>()
+    private val autoConnectAttempted = ConcurrentHashMap.newKeySet<String>()
     private val dirtyAccounts = ConcurrentHashMap.newKeySet<String>()
 
     @Volatile
@@ -266,8 +267,18 @@ object DriveBackup {
 
         val currentEmail = ListeningAccountScope.normalizeEmail(_settings.value.account)
         if (email != null && currentEmail == email && !clearUserOptOut) {
-            if (!_settings.value.needsSignIn || accountConnectJob?.isActive == true) {
-                return
+            val current = _settings.value
+            when {
+                accountConnectJob?.isActive == true -> return
+                !current.needsSignIn && !current.needsDevice -> {
+                    syncIfStale(app, maxAgeMs = FOREGROUND_SYNC_COOLDOWN_MS)
+                    return
+                }
+                !current.needsSignIn && current.needsDevice -> {
+                    chooseNewDevice(app)
+                    return
+                }
+                current.needsSignIn && current.lastError != null && email in autoConnectAttempted -> return
             }
         }
 
@@ -290,6 +301,7 @@ object DriveBackup {
         if (clearUserOptOut) {
             prefs.edit { remove(accountKey(email, KEY_USER_DISCONNECTED)) }
             consentDismissedThisSession.remove(email)
+            autoConnectAttempted.remove(email)
         }
 
         if (currentEmail != email) {
@@ -329,8 +341,21 @@ object DriveBackup {
             }
         }
 
-        if (!DriveAuth.available(app)) return
+        if (!DriveAuth.available(app)) {
+            save {
+                it.copy(
+                    account = email,
+                    needsSignIn = true,
+                    lastError = "Google Play services is unavailable on this device.",
+                    lastSyncAt = lastSync,
+                    identity = identity,
+                    forkedTo = forked,
+                )
+            }
+            return
+        }
 
+        autoConnectAttempted.add(email)
         accountConnectJob = scope.launch {
             try {
                 when (val outcome = DriveAuth.authorize(app, email)) {
@@ -343,6 +368,7 @@ object DriveBackup {
                                 account = email,
                                 accountName = if (currentEmail == email) it.accountName else null,
                                 needsSignIn = true,
+                                lastError = null,
                                 lastSyncAt = lastSync,
                                 identity = identity,
                                 forkedTo = forked,
@@ -355,16 +381,17 @@ object DriveBackup {
                 }
             } catch (e: CancellationException) {
                 throw e
-            } catch (_: Exception) {
-                // E.g. the Gmail signed into WebView isn't an Android system account
-                // on this phone yet; keep local per-account stats without crashing.
+            } catch (e: Exception) {
+                val message = DriveAuth.describeError(app, e)
                 save {
-                    Settings(
-                        account = if (currentEmail == email) it.account else null,
+                    it.copy(
+                        account = email,
                         accountName = if (currentEmail == email) it.accountName else null,
                         frequency = it.frequency,
                         overCellular = it.overCellular,
                         lastSyncAt = lastSync,
+                        lastError = message,
+                        needsSignIn = true,
                         identity = identity,
                         forkedTo = forked,
                     )
@@ -471,6 +498,22 @@ object DriveBackup {
         }
     }
 
+    /** Records an interactive Drive authorization failure so Settings/Replay surface it. */
+    fun recordAuthError(context: Context, email: String?, error: Throwable) {
+        val message = DriveAuth.describeError(context.applicationContext, error)
+        ListeningAccountScope.normalizeEmail(email)?.let { consentDismissedThisSession.add(it) }
+        if (email != null && _pendingConsent.value?.email.equals(email, ignoreCase = true)) {
+            _pendingConsent.value = null
+        }
+        save {
+            it.copy(
+                account = it.account ?: ListeningAccountScope.normalizeEmail(email),
+                needsSignIn = true,
+                lastError = message,
+            )
+        }
+    }
+
     /** The second half, once the sheet has been answered. */
     suspend fun finishSignIn(context: Context, data: Intent?) {
         when (val outcome = DriveAuth.fromIntent(context, data)) {
@@ -493,6 +536,7 @@ object DriveBackup {
             prefs.edit { remove(accountKey(email, KEY_USER_DISCONNECTED)) }
         }
         consentDismissedThisSession.remove(email)
+        autoConnectAttempted.remove(email)
         if (_pendingConsent.value?.email.equals(email, ignoreCase = true) ||
             (expectedEmail != null && _pendingConsent.value?.email.equals(expectedEmail, ignoreCase = true))
         ) {
@@ -520,7 +564,7 @@ object DriveBackup {
                 accountName = profile.name,
                 needsSignIn = false,
                 lastSyncAt = savedLastSync,
-                lastError = if (it.needsSignIn) null else it.lastError,
+                lastError = null,
                 identity = savedIdentity,
                 forkedTo = savedForked,
             )

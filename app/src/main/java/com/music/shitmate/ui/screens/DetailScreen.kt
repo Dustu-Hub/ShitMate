@@ -771,7 +771,11 @@ fun DetailScreen(
                     // numbers those rows instead, and so does this.
                     val numbered = page.type == BrowseType.ALBUM
                     val isCurrentRow = playingRowMatcher(matches.map { it.value }, currentSong)
-                    if (matches.isEmpty() && state.data.isNotEmpty()) {
+                    if (state.data.isEmpty()) {
+                        item(key = "empty-collection") {
+                            MessageState(stringResource(R.string.downloaded_collection_empty))
+                        }
+                    } else if (matches.isEmpty()) {
                         item(key = "no-matches") {
                             MessageState(stringResource(R.string.nothing_matches, query))
                         }

@@ -544,8 +544,20 @@ object YtMusicRepository {
 
     /** Signed-in profile for the settings header. Null when signed out. */
     suspend fun account(): Result<Account> = call("account") {
-        InnertubeParser.parseAccount(Innertube.accountMenu())
+        val menu = Innertube.accountMenu()
+        val parsed = InnertubeParser.parseAccount(menu)
             ?: error("No account details")
+        // account_menu frequently returns only @channelHandle (especially on
+        // Brand Channels). Resolve the underlying Google Gmail address from the
+        // account switcher endpoints so multi-device Gmail sync always has an email.
+        val resolvedEmail = InnertubeParser.parseGoogleEmail(menu)
+            ?: runCatching { Innertube.accountSwitcher() }.getOrNull()?.let(InnertubeParser::parseGoogleEmail)
+            ?: runCatching { Innertube.accountsList() }.getOrNull()?.let(InnertubeParser::parseGoogleEmail)
+        if (resolvedEmail != null && !parsed.email.equals(resolvedEmail, ignoreCase = true)) {
+            parsed.copy(email = resolvedEmail)
+        } else {
+            parsed
+        }
     }
 
     /**

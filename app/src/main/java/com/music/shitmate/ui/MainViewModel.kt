@@ -1708,11 +1708,23 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                     authStore.upsertSession(updated, activate = false)
                     _googleAccounts.value = authStore.sessions
                 }
-                syncListeningAccount(resolvedEmail)
+                if (resolvedEmail != null) {
+                    syncListeningAccount(resolvedEmail)
+                } else {
+                    ListeningAccountScope.normalizeEmail(DriveBackup.settings.value.account)?.let {
+                        syncListeningAccount(it)
+                    }
+                }
             } else if (account != null) {
                 val resolvedEmail = ListeningAccountScope.normalizeEmail(account.email)
                     ?: ListeningAccountScope.normalizeEmail(authStore.activeSession?.email)
-                syncListeningAccount(resolvedEmail)
+                if (resolvedEmail != null) {
+                    syncListeningAccount(resolvedEmail)
+                } else {
+                    ListeningAccountScope.normalizeEmail(DriveBackup.settings.value.account)?.let {
+                        syncListeningAccount(it)
+                    }
+                }
             }
         }
     }
@@ -2834,7 +2846,8 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             browseId.startsWith(OfflinePlaylists.PREFIX) -> BrowseType.PLAYLIST
             browseId.startsWith("UC") -> BrowseType.ARTIST
             browseId.startsWith("MPREb") || browseId.startsWith("VLOLAK") || browseId.startsWith("OLAK") -> BrowseType.ALBUM
-            browseId.startsWith("VL") || browseId.startsWith("PL") -> BrowseType.PLAYLIST
+            browseId.startsWith("VL") || browseId.startsWith("PL") ||
+                browseId.startsWith("RD") || browseId == "LM" -> BrowseType.PLAYLIST
             else -> fallback
         }
     }
@@ -3213,10 +3226,15 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             }
         }
         return when {
-            Downloads.recordIdOf(browseId) != null ->
-                nonEmpty(downloadedPlaylist(browseId)) { text(R.string.downloaded_playlist_empty) }
+            Downloads.recordIdOf(browseId) != null -> {
+                val id = Downloads.recordIdOf(browseId)
+                val record = id?.let { Downloads.collections.value[it] }
+                val tracks = downloadedPlaylist(browseId)
+                if (record?.userCreated == true) UiState.Success(tracks)
+                else nonEmpty(tracks) { text(R.string.downloaded_playlist_empty) }
+            }
             browseId == "local:downloads" ->
-                nonEmpty(Downloads.getDownloadedSongs(context)) { "No downloaded tracks" }
+                UiState.Success(Downloads.getDownloadedSongs(context))
             browseId == CACHE_FOLDER_BROWSE_ID -> cachedSongsState()
             browseId == "local:all" -> if (!LocalMediaRepository.hasStoragePermission(context)) {
                 UiState.Error(text(R.string.storage_required_read))
@@ -3560,10 +3578,12 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             // login, never a new Google account. For a fresh sign-in, matching
             // a non-empty email upgrades the existing entry instead of adding
             // a duplicate after cookies rotate.
+            val normalizedAccountEmail = ListeningAccountScope.normalizeEmail(account.email)
             val accountId = when (mode) {
                 WebSessionMode.SWITCH_CHANNEL -> oldAccountId
-                WebSessionMode.SIGN_IN -> authStore.sessions.firstOrNull {
-                    account.email.isNotBlank() && it.email.equals(account.email, ignoreCase = true)
+                WebSessionMode.SIGN_IN -> authStore.sessions.firstOrNull { saved ->
+                    val target = normalizedAccountEmail ?: account.email
+                    target.isNotBlank() && saved.email.equals(target, ignoreCase = true)
                 }?.accountId ?: sessionId(session.cookie, null)
             }
             if (accountId == null) {

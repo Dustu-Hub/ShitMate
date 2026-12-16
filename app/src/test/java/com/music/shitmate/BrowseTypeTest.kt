@@ -28,6 +28,8 @@ class BrowseTypeTest {
     fun `resolves VLPL and PL playlist IDs as BrowseType PLAYLIST`() {
         assertEquals(BrowseType.PLAYLIST, MainViewModel.browseTypeOf("VLPL1234567890"))
         assertEquals(BrowseType.PLAYLIST, MainViewModel.browseTypeOf("PL1234567890"))
+        assertEquals(BrowseType.PLAYLIST, MainViewModel.browseTypeOf("RDCLAK5uy_mix_1234"))
+        assertEquals(BrowseType.PLAYLIST, MainViewModel.browseTypeOf("LM"))
         assertEquals(BrowseType.PLAYLIST, MainViewModel.browseTypeOf("${Downloads.PLAYLIST_PREFIX}local_downloads"))
     }
 

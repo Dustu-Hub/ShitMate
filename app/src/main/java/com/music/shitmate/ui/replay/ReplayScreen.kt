@@ -53,8 +53,10 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import coil3.compose.AsyncImage
 import com.music.shitmate.R
+import com.music.shitmate.data.backup.DriveBackup
 import com.music.shitmate.data.model.ROW_ART_PX
 import com.music.shitmate.data.model.Song
 import com.music.shitmate.data.model.artworkAt
@@ -111,6 +113,7 @@ fun ReplayScreen(
     modifier: Modifier = Modifier,
     listState: LazyListState = rememberLazyListState(),
     landingPage: ReplayStoryPage = ReplayStoryPage.INTRO,
+    onOpenDriveSync: (() -> Unit)? = null,
 ) {
     val context = LocalContext.current
     val summary = state.summary
@@ -174,7 +177,7 @@ fun ReplayScreen(
             modifier = Modifier.fillMaxSize(),
             contentPadding = contentPadding,
         ) {
-            item("heading") { Heading(state, onPeriodChange, dark) }
+            item("heading") { Heading(state, onPeriodChange, onOpenDriveSync, dark) }
 
             when {
                 state.loading && summary == null -> item("loading") {
@@ -265,9 +268,16 @@ fun ReplayScreen(
 // ── Heading ─────────────────────────────────────────────────────────────────
 
 @Composable
-private fun Heading(state: ReplayState, onPeriodChange: (ReplayPeriod) -> Unit, dark: Boolean) {
+private fun Heading(
+    state: ReplayState,
+    onPeriodChange: (ReplayPeriod) -> Unit,
+    onOpenDriveSync: (() -> Unit)?,
+    dark: Boolean,
+) {
     val context = LocalContext.current
     val textColor = if (dark) Color.White else Color.Black
+    val driveSettings by DriveBackup.settings.collectAsStateWithLifecycle()
+    val driveProgress by DriveBackup.progress.collectAsStateWithLifecycle()
     Column(Modifier.padding(horizontal = PAGE_GUTTER + 4.dp)) {
         Spacer(Modifier.height(48.dp))
         Text(
@@ -281,6 +291,32 @@ private fun Heading(state: ReplayState, onPeriodChange: (ReplayPeriod) -> Unit, 
             style = MaterialTheme.typography.titleMedium,
             color = textColor.copy(alpha = 0.6f),
         )
+        if (onOpenDriveSync != null &&
+            (driveSettings.account != null || driveSettings.needsSignIn || driveSettings.lastError != null)
+        ) {
+            val statusText = when {
+                driveProgress is DriveBackup.Progress.Running ->
+                    "Syncing listening stats…"
+                driveSettings.lastError != null || driveSettings.needsSignIn ->
+                    "Cross-device Gmail sync needs setup · Tap to fix"
+                driveSettings.lastSyncAt > 0L ->
+                    "Synced across devices via ${driveSettings.account}"
+                else ->
+                    "Cross-device sync ready · Tap for Drive details"
+            }
+            val needsAttention = driveProgress !is DriveBackup.Progress.Running &&
+                (driveSettings.lastError != null || driveSettings.needsSignIn)
+            Spacer(Modifier.height(6.dp))
+            Text(
+                text = statusText,
+                style = MaterialTheme.typography.labelMedium,
+                color = if (needsAttention) AccentRed else textColor.copy(alpha = 0.65f),
+                modifier = Modifier
+                    .clip(RoundedCornerShape(8.dp))
+                    .clickable(onClick = onOpenDriveSync)
+                    .padding(vertical = 2.dp),
+            )
+        }
         Spacer(Modifier.height(14.dp))
         PeriodPicker(state.period, onPeriodChange, dark)
         Spacer(Modifier.height(18.dp))

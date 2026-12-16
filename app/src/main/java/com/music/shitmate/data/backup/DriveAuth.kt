@@ -10,6 +10,8 @@ import com.google.android.gms.auth.api.identity.AuthorizationResult
 import com.google.android.gms.auth.api.identity.Identity
 import com.google.android.gms.common.ConnectionResult
 import com.google.android.gms.common.GoogleApiAvailability
+import com.google.android.gms.common.api.ApiException
+import com.google.android.gms.common.api.CommonStatusCodes
 import com.google.android.gms.common.api.Scope
 import com.google.android.gms.tasks.Task
 import com.music.shitmate.data.Http
@@ -108,6 +110,35 @@ object DriveAuth {
         if (hasResolution() && pending != null) return Outcome.NeedsConsent(pending)
         val token = accessToken ?: error("Google didn't return an access token")
         return Outcome.Granted(token)
+    }
+
+    /** True when Play services refused authorization due to OAuth client configuration. */
+    fun isConfigError(error: Throwable): Boolean =
+        (error as? ApiException)?.statusCode == CommonStatusCodes.DEVELOPER_ERROR
+
+    /** Human-readable diagnosis for Drive OAuth / Play services authorization errors. */
+    fun describeError(context: Context, error: Throwable): String {
+        if (error is ApiException) {
+            return when (error.statusCode) {
+                CommonStatusCodes.DEVELOPER_ERROR ->
+                    "Google Drive OAuth isn't registered for ${context.packageName} in Google Cloud Console (error 10)."
+                CommonStatusCodes.NETWORK_ERROR ->
+                    "Network error while contacting Google Play services."
+                CommonStatusCodes.SIGN_IN_REQUIRED ->
+                    "Google Drive access needs permission — tap Sign in."
+                CommonStatusCodes.CANCELED ->
+                    "Google Drive sign-in was cancelled."
+                CommonStatusCodes.TIMEOUT ->
+                    "Google Play services timed out. Try again."
+                5 ->
+                    "This Gmail isn't added in Android Settings -> Accounts on this device yet."
+                else ->
+                    error.statusCode.let { code ->
+                        error.message?.takeIf { it.isNotBlank() } ?: "Google authorization failed (code $code)."
+                    }
+            }
+        }
+        return error.message?.takeIf { it.isNotBlank() } ?: error.javaClass.simpleName
     }
 }
 

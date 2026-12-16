@@ -128,21 +128,21 @@ object LocalGroups {
         songs: List<Song>,
         collections: List<DownloadedCollection>,
     ): List<LocalGroup> {
-        val asked = collections.map { collection ->
-            LocalGroup(
-                browseId = Downloads.pageIdFor(collection.id),
-                title = collection.title,
-                // A playlist's tracks are off forty releases, so the first
-                // one's artist is no credit for it.
-                subtitle = collection.subtitle.ifBlank {
-                    if (collection.playlist) "" else collection.songs.firstOrNull()?.artist.orEmpty()
-                },
-                thumbnailUrl = collection.thumbnailUrl,
-                type = if (collection.playlist) BrowseType.PLAYLIST else BrowseType.ALBUM,
-                songs = collection.songs,
-                downloadId = collection.id,
-            )
-        }
+        val asked = collections
+            .filter { !it.playlist }
+            .map { collection ->
+                LocalGroup(
+                    browseId = Downloads.pageIdFor(collection.id),
+                    title = collection.title,
+                    subtitle = collection.subtitle.ifBlank {
+                        collection.songs.firstOrNull()?.artist.orEmpty()
+                    },
+                    thumbnailUrl = collection.thumbnailUrl,
+                    type = BrowseType.ALBUM,
+                    songs = collection.songs,
+                    downloadId = collection.id,
+                )
+            }
         val claimed = asked.mapTo(HashSet()) { it.title.lowercase(Locale.ROOT) }
         val derived = songs
             .groupBy { it.albumName }
@@ -158,6 +158,23 @@ object LocalGroups {
                 .thenBy { it.title.lowercase(Locale.ROOT) },
         )
     }
+
+    /** Downloaded playlists (auto-created on full playlist download and user-created playlists). */
+    fun playlistsOf(collections: List<DownloadedCollection>): List<LocalGroup> =
+        collections
+            .filter { it.playlist }
+            .map { collection ->
+                LocalGroup(
+                    browseId = Downloads.pageIdFor(collection.id),
+                    title = collection.title,
+                    subtitle = collection.subtitle,
+                    thumbnailUrl = collection.thumbnailUrl,
+                    type = BrowseType.PLAYLIST,
+                    songs = collection.songs,
+                    downloadId = collection.id,
+                )
+            }
+            .sortedBy { it.title.lowercase(Locale.ROOT) }
 
     /**
      * The Artists tab, by name. No cover of their own: a track's sleeve is not

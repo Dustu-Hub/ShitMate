@@ -36,6 +36,7 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.google.android.gms.common.api.ApiException
 import com.google.android.gms.common.api.CommonStatusCodes
+import com.music.shitmate.BuildConfig
 import com.music.shitmate.R
 import com.music.shitmate.data.backup.BackupFrequency
 import com.music.shitmate.data.backup.DriveAuth
@@ -131,10 +132,10 @@ fun DriveBackupScreen(
                 throw e
             } catch (e: ApiException) {
                 if (e.statusCode != CommonStatusCodes.CANCELED) {
-                    connectError = e.message ?: context.getString(R.string.unknown_error)
+                    connectError = DriveAuth.describeError(context, e)
                 }
             } catch (e: Exception) {
-                connectError = e.message ?: context.getString(R.string.unknown_error)
+                connectError = DriveAuth.describeError(context, e)
             }
         }
     }
@@ -156,7 +157,7 @@ fun DriveBackupScreen(
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                connectError = e.message ?: context.getString(R.string.unknown_error)
+                connectError = DriveAuth.describeError(context, e)
             }
         }
     }
@@ -232,9 +233,20 @@ fun DriveBackupScreen(
         }
 
         // ---- Account --------------------------------------------------------
+        val displayedAccountError = connectError ?: settings.lastError
+        val needsOAuthConfig = displayedAccountError?.contains("Google Cloud Console", ignoreCase = true) == true
+        val setupFooter = if (needsOAuthConfig) {
+            "${stringResource(R.string.drive_connect_failed, displayedAccountError)}\n\n" +
+                "To enable Drive sync, open Google Cloud Console -> Enable Google Drive API -> " +
+                "Configure OAuth consent screen (scope: drive.appdata) -> Create an Android OAuth Client ID:\n" +
+                "• Package: ${BuildConfig.APPLICATION_ID}\n" +
+                "• SHA-1 (release keystore): $RELEASE_KEYSTORE_SHA1"
+        } else {
+            displayedAccountError?.let { stringResource(R.string.drive_connect_failed, it) }
+        }
         SettingsGroup(
             header = stringResource(R.string.drive_account_header),
-            footer = connectError?.let { stringResource(R.string.drive_connect_failed, it) },
+            footer = setupFooter,
         ) {
             val account = settings.account
             when {
@@ -247,7 +259,7 @@ fun DriveBackupScreen(
                 settings.needsSignIn -> SettingsRow(
                     icon = SfIcons.Warning,
                     title = account,
-                    subtitle = stringResource(R.string.drive_sign_in_again_subtitle),
+                    subtitle = displayedAccountError ?: stringResource(R.string.drive_sign_in_again_subtitle),
                     value = stringResource(R.string.drive_sign_in_again),
                     onClick = { signIn {} },
                 )
@@ -463,3 +475,6 @@ internal fun formatWhen(context: Context, millis: Long): String = DateUtils.form
     millis,
     DateUtils.FORMAT_SHOW_DATE or DateUtils.FORMAT_SHOW_TIME or DateUtils.FORMAT_ABBREV_MONTH,
 )
+
+private const val RELEASE_KEYSTORE_SHA1 =
+    "88:1C:F5:D2:27:53:2B:19:27:5B:AF:72:30:FC:B6:E7:6B:B7:3A:2A"

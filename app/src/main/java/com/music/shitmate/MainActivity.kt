@@ -173,6 +173,7 @@ import com.music.shitmate.data.settings.ThemeMode
 import com.music.shitmate.ui.components.AccountProfileSelector
 import com.music.shitmate.ui.components.DacVolumeHud
 import com.music.shitmate.ui.components.DacVolumeKeys
+import com.music.shitmate.ui.components.DownloadCollectionsModalsHost
 import com.music.shitmate.ui.components.LocalPlayingBarsMotion
 import com.music.shitmate.ui.components.handleDacVolumeKey
 import com.music.shitmate.ui.components.VolumeHud
@@ -429,6 +430,91 @@ internal fun shouldSkipAfterDislike(
 internal fun inPageOrder(shown: List<String>, page: List<String>): Boolean {
     val rest = page.iterator()
     return shown.all { key -> rest.asSequence().any { it == key } }
+}
+
+private fun dispatchDownloadBatch(
+    context: Context,
+    scope: kotlinx.coroutines.CoroutineScope,
+    requested: List<Song>,
+    from: DownloadTarget?,
+    destinationCollectionIds: List<String>,
+    explainedDownloadExclusions: MutableSet<String>,
+    onAddonLeftOut: (Pair<String, SourceRegistry.DownloadExclusion>) -> Unit,
+    onRequestNotifyPermission: () -> Unit,
+    onRequestStoragePermission: (pendingSongs: List<Song>, pendingFrom: DownloadTarget?, pendingCollections: List<String>) -> Unit,
+) {
+    val saved = Downloads.saved.value
+    val songs = requested
+        .filter { it.videoId !in saved }
+        .map { song ->
+            val cover = from?.thumbnailUrl
+            if (song.thumbnailUrl.isNullOrBlank() && !cover.isNullOrBlank()) {
+                song.copy(thumbnailUrl = cover)
+            } else {
+                song
+            }
+        }
+    val blocked = songs.isNotEmpty() && !AppSettings.downloadsAllowedNow &&
+        songs.none { Downloads.servableFromCache(it.videoId) }
+    if (songs.isNotEmpty() && !blocked) {
+        val needsStorage = AppSettings.exportDownloads.value && DownloadStore.needsLegacyPermission() &&
+            ContextCompat.checkSelfPermission(
+                context,
+                Manifest.permission.WRITE_EXTERNAL_STORAGE,
+            ) != PackageManager.PERMISSION_GRANTED
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            ContextCompat.checkSelfPermission(
+                context,
+                Manifest.permission.POST_NOTIFICATIONS,
+            ) != PackageManager.PERMISSION_GRANTED
+        ) {
+            onRequestNotifyPermission()
+        }
+
+        if (needsStorage) {
+            onRequestStoragePermission(songs, from, destinationCollectionIds)
+        } else {
+            songs.forEach { Downloads.enqueue(context, it, from?.title) }
+            if (from != null) Downloads.markRequested(from.id, songs.map { it.videoId })
+        }
+        if (!songs.all { Downloads.servableFromCache(it.videoId) }) {
+            SourceRegistry.addonsLeftOutOfDownloads()
+                .firstOrNull { (config, why) -> explainedDownloadExclusions.add("${config.id}:$why") }
+                ?.let { (config, why) -> onAddonLeftOut(config.displayName to why) }
+        }
+    }
+    if (destinationCollectionIds.isNotEmpty() && !blocked) {
+        Downloads.addSongsToCollections(destinationCollectionIds, requested)
+    }
+    if (from != null && !blocked) {
+        Downloads.rememberCollection(from, requested)
+        if (!from.thumbnailUrl.isNullOrBlank()) {
+            scope.launch(Dispatchers.IO) {
+                MediaTagger.cacheArtwork(context.applicationContext, from.thumbnailUrl)
+                    ?.let { Downloads.rememberCollectionArtwork(from.id, it) }
+            }
+        }
+    }
+    when {
+        blocked -> Toast.makeText(
+            context,
+            context.getString(R.string.wifi_only_download_refusal),
+            Toast.LENGTH_LONG,
+        ).show()
+        requested.size > 1 -> {
+            val message = if (songs.isEmpty()) {
+                context.getString(R.string.already_downloaded)
+            } else {
+                context.resources.getQuantityString(
+                    R.plurals.downloading_song_count,
+                    songs.size,
+                    songs.size,
+                )
+            }
+            Toast.makeText(context, message, Toast.LENGTH_SHORT).show()
+        }
+    }
 }
 
 
@@ -796,6 +882,10 @@ private fun ShitMateApp(
     // file on it, and for "New playlist" on Local Music's Playlists tab.
     var offlinePlaylistTarget by remember { mutableStateOf<Song?>(null) }
     var creatingOfflinePlaylist by remember { mutableStateOf(false) }
+    var createDownloadCollectionMode by remember { mutableStateOf<Boolean?>(null) }
+    var downloadDestinationSongs by remember { mutableStateOf<List<Song>?>(null) }
+    var downloadDestinationPreferCache by remember { mutableStateOf(false) }
+    var addDownloadedSongsTarget by remember { mutableStateOf<List<Song>?>(null) }
     var showSpotifyImportDialog by remember { mutableStateOf(false) }
     // Which album or playlist the collection menu is open on, or null when it
     // is shut. One slot for every surface that can open it — the shelves on
@@ -1434,8 +1524,8 @@ private fun ShitMateApp(
                 DriveBackup.finishSignIn(context, answer.data)
             } catch (e: kotlin.coroutines.cancellation.CancellationException) {
                 throw e
-            } catch (_: Exception) {
-                pending?.let { DriveBackup.dismissPendingConsent(it.email) }
+            } catch (e: Exception) {
+                DriveBackup.recordAuthError(context, pending?.email, e)
             }
         }
     }
@@ -2279,6 +2369,7 @@ private fun ShitMateApp(
      * permission arrives as forty loose tracks.
      */
     var downloadPendingFrom by remember { mutableStateOf<DownloadTarget?>(null) }
+    var downloadPendingCollections by remember { mutableStateOf<List<String>>(emptyList()) }
     val notifyPermission = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestPermission(),
     ) { /* Refusing costs the progress notification, not the download. */ }
@@ -2287,13 +2378,16 @@ private fun ShitMateApp(
     ) { granted ->
         val songs = downloadPending
         val from = downloadPendingFrom
+        val destinationIds = downloadPendingCollections
         downloadPending = emptyList()
         downloadPendingFrom = null
+        downloadPendingCollections = emptyList()
         when {
             songs.isEmpty() -> Unit
             granted -> {
                 songs.forEach { Downloads.enqueue(context, it, from?.title) }
                 if (from != null) Downloads.markRequested(from.id, songs.map { it.videoId })
+                if (destinationIds.isNotEmpty()) Downloads.addSongsToCollections(destinationIds, songs)
             }
             // The one case where refusing is fatal: below API 29 there is no
             // other way to reach the Music folder.
@@ -2359,154 +2453,44 @@ private fun ShitMateApp(
     // it decomposed into — see [Downloads.rememberCollection]. Null for a single
     // track, which is not a release however many of them are asked for one at a
     // time.
-    val startDownload: (List<Song>, DownloadTarget?) -> Unit = { requested, from ->
-        val saved = Downloads.saved.value
-        // Already on disk, and already queued or running: neither needs asking
-        // again. What's left is what a tap on "Download" actually means.
-        //
-        // The release's cover is stamped onto any row that hasn't got one, as a
-        // last check before the tap becomes a file.
-        //
-        // An album page bills its artwork once, in the header — its track rows
-        // carry no thumbnail at all, see [InnertubeParser.parseResponsiveListItem]
-        // — and a row that reaches [MediaTagger.artworkFor] with a null url is a
-        // track saved with no cover in the file and none in [SavedSongMetadata]
-        // either, so nothing downstream can draw one afterwards.
-        // `MainViewModel.withArtwork` normally fills those in as a page loads and
-        // covers the usual route here; this is the backstop for a list that
-        // reached this function some other way, and it is worth having precisely
-        // because the failure is silent and permanent — the file is written
-        // without a cover, and re-downloading adopts the untagged copy rather
-        // than replacing it.
-        val songs = requested
-            .filter { it.videoId !in saved }
-            .map { song ->
-                val cover = from?.thumbnailUrl
-                if (song.thumbnailUrl.isNullOrBlank() && !cover.isNullOrBlank()) {
-                    song.copy(thumbnailUrl = cover)
-                } else {
-                    song
-                }
-            }
-        // Asked here as well as inside [Downloads.enqueue] — not instead of it.
-        // Enqueue is the invariant and has to refuse whoever calls it, including
-        // the storage-permission continuation below, which resumes long enough
-        // after this check for the connection to have changed under it. This is
-        // the one place that knows the tap was for forty tracks and can say so
-        // once, rather than leaving forty identical failed rows to be read.
-        // A copy out of the song cache spends no data, so Wi-Fi only does not
-        // refuse a batch that has one — [Downloads.enqueue] still refuses the
-        // tracks in it that would need the network.
-        val blocked = songs.isNotEmpty() && !AppSettings.downloadsAllowedNow &&
-            songs.none { Downloads.servableFromCache(it.videoId) }
-        if (songs.isNotEmpty() && !blocked) {
-            val needsStorage = AppSettings.exportDownloads.value && DownloadStore.needsLegacyPermission() &&
-                ContextCompat.checkSelfPermission(
-                    context,
-                    Manifest.permission.WRITE_EXTERNAL_STORAGE,
-                ) != PackageManager.PERMISSION_GRANTED
-
-            // Asked for here rather than at launch because here is where it means
-            // something: a download is the first thing this app does that the user
-            // is expected to walk away from.
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
-                ContextCompat.checkSelfPermission(
-                    context,
-                    Manifest.permission.POST_NOTIFICATIONS,
-                ) != PackageManager.PERMISSION_GRANTED
-            ) {
-                notifyPermission.launch(Manifest.permission.POST_NOTIFICATIONS)
-            }
-
-            if (needsStorage) {
-                downloadPending = songs
-                downloadPendingFrom = from
+    val startDownloadWithCollections: (List<Song>, DownloadTarget?, List<String>) -> Unit = { requested, from, destinationCollectionIds ->
+        dispatchDownloadBatch(
+            context = context,
+            scope = scope,
+            requested = requested,
+            from = from,
+            destinationCollectionIds = destinationCollectionIds,
+            explainedDownloadExclusions = explainedDownloadExclusions,
+            onAddonLeftOut = { addonLeftOutOfDownload = it },
+            onRequestNotifyPermission = { notifyPermission.launch(Manifest.permission.POST_NOTIFICATIONS) },
+            onRequestStoragePermission = { pendingSongs, pendingFrom, pendingCols ->
+                downloadPending = pendingSongs
+                downloadPendingFrom = pendingFrom
+                downloadPendingCollections = pendingCols
                 storagePermission.launch(Manifest.permission.WRITE_EXTERNAL_STORAGE)
-            } else {
-                songs.forEach { Downloads.enqueue(context, it, from?.title) }
-                if (from != null) Downloads.markRequested(from.id, songs.map { it.videoId })
-            }
-            // Said once per addon and reason per session, and only for a batch
-            // that will reach the sources at all — a copy out of the song cache
-            // never asks them. Without it the addon was passed over in silence
-            // and the file simply arrived from JioSaavn or YouTube.
-            if (!songs.all { Downloads.servableFromCache(it.videoId) }) {
-                SourceRegistry.addonsLeftOutOfDownloads()
-                    .firstOrNull { (config, why) -> explainedDownloadExclusions.add("${config.id}:$why") }
-                    ?.let { (config, why) -> addonLeftOutOfDownload = config.displayName to why }
-            }
-        }
-        // Recorded for everything that was asked for, not just what still has to
-        // be fetched: a release whose tracks are already on the device is still
-        // that release, and the point of the record is to group them. Skipped
-        // only when the whole batch was refused, since then there will be
-        // nothing on disk for it to group.
-        if (from != null && !blocked) {
-            Downloads.rememberCollection(from, requested)
-            // A collection cover is not part of any audio file. Cache the
-            // header image separately so its Downloads card still has artwork
-            // with no connection, then atomically replace the remote URL in
-            // the persisted collection record.
-            if (!from.thumbnailUrl.isNullOrBlank()) {
-                scope.launch(Dispatchers.IO) {
-                    MediaTagger.cacheArtwork(context.applicationContext, from.thumbnailUrl)
-                        ?.let { Downloads.rememberCollectionArtwork(from.id, it) }
-                }
-            }
-        }
-        when {
-            // The row's own icon reports a queued download, so a single tap
-            // normally needs no toast — but a refused one leaves the row exactly
-            // as it was, and a button that visibly does nothing is worse than a
-            // long message. So this one is said whatever the count.
-            blocked -> Toast.makeText(
-                context,
-                context.getString(R.string.wifi_only_download_refusal),
-                Toast.LENGTH_LONG,
-            ).show()
-            requested.size > 1 -> {
-                val message = if (songs.isEmpty()) {
-                    context.getString(R.string.already_downloaded)
-                } else {
-                    context.resources.getQuantityString(
-                        R.plurals.downloading_song_count,
-                        songs.size,
-                        songs.size,
-                    )
-                }
-                Toast.makeText(context, message, Toast.LENGTH_SHORT).show()
-            }
-        }
+            },
+        )
     }
-    // The Cached songs folder's download buttons. The song cache already holds
-    // these tracks, so they are saved from its copy — no data spent, no
-    // connection needed — rather than fetched afresh at the Download quality
-    // setting. See [Downloads.preferCachedCopy]. The folder's own second line
-    // ("YouTube · 4.2 MB") is the cache's, not the file's, and stays behind.
+    val startDownload: (List<Song>, DownloadTarget?) -> Unit = { requested, from ->
+        startDownloadWithCollections(requested, from, emptyList())
+    }
     val downloadFromCache: (List<Song>) -> Unit = { songs ->
         val cleaned = songs.map { it.copy(downloadFormat = null, localDateAddedSeconds = null) }
-        Downloads.preferCachedCopy(cleaned.map { it.videoId })
-        startDownload(cleaned, null)
+        if (cleaned.size == 1) {
+            downloadDestinationPreferCache = true
+            downloadDestinationSongs = cleaned
+        } else {
+            Downloads.preferCachedCopy(cleaned.map { it.videoId })
+            startDownload(cleaned, null)
+        }
     }
     val removedFromCacheMessage = stringResource(R.string.removed_from_cache)
-    // Takes tracks out of the song cache — the folder's selection, or one
-    // song's menu. The open folder re-reads itself off [AudioCache.contentsChanged].
     val removeFromCache: (List<Song>) -> Unit = { songs ->
         scope.launch {
             val removed = songs.sumOf { AudioCache.remove(it.videoId) }
             if (removed > 0) showQueueNotice(removedFromCacheMessage)
         }
     }
-    /**
-     * One track on its own, which is never a release.
-     *
-     * A track reached through AutoPlay or a radio queue often has no duration
-     * string at all — YouTube's watch-queue rows don't always send
-     * `lengthText` — while the player itself knows exactly how long the same
-     * track runs once it has loaded. Backfilled from there when it's the song
-     * on screen, so downloading it isn't handed a duration of zero and
-     * silently skipped for lyrics — see [LyricsTag.forTrack].
-     */
     val downloadSong: (Song) -> Unit = { song ->
         val withDuration = if (song.durationMillis() <= 0L &&
             player.song?.videoId == song.videoId && player.durationMs > 0L
@@ -2515,7 +2499,8 @@ private fun ShitMateApp(
         } else {
             song
         }
-        startDownload(listOf(withDuration), null)
+        downloadDestinationPreferCache = false
+        downloadDestinationSongs = listOf(withDuration)
     }
 
     val performQueueBulkAction: suspend (List<Song>, QueueBulkAction) -> Boolean = { songs, action ->
@@ -2536,9 +2521,15 @@ private fun ShitMateApp(
                 }
                 QueueBulkAction.DOWNLOAD -> {
                     val requested = songs.filter { it.localUri == null }.distinctBy { it.videoId }
-                    if (requested.isEmpty()) {
-                        Toast.makeText(context, R.string.already_downloaded, Toast.LENGTH_SHORT).show()
-                    } else startDownload(requested, null)
+                    when {
+                        requested.isEmpty() ->
+                            Toast.makeText(context, R.string.already_downloaded, Toast.LENGTH_SHORT).show()
+                        requested.size == 1 -> {
+                            downloadDestinationPreferCache = false
+                            downloadDestinationSongs = requested
+                        }
+                        else -> startDownload(requested, null)
+                    }
                     true
                 }
             }
@@ -3207,6 +3198,7 @@ private fun ShitMateApp(
                                 contentPadding = listPadding,
                                 listState = replayListState,
                                 landingPage = replayLandingPage,
+                                onOpenDriveSync = { navigator.push(AppRoute.DriveBackup) },
                             )
                         } else if (pageRoute == AppRoute.Spotify) {
                             SpotifyLibraryScreen(
@@ -3592,9 +3584,21 @@ private fun ShitMateApp(
                                     },
                                     onDownload = if (isCache) downloadFromCache else null,
                                     onRemoveFromCache = if (isCache) removeFromCache else null,
-                                    tabs = if (isDevice) LocalFolderTab.DEVICE else LocalFolderTab.BASIC,
+                                    tabs = when {
+                                        isDevice -> LocalFolderTab.DEVICE
+                                        isDownloads -> LocalFolderTab.DOWNLOADS
+                                        else -> LocalFolderTab.BASIC
+                                    },
                                     playlists = if (isDevice) offlinePlaylistGroups else emptyList(),
-                                    onCreatePlaylist = if (isDevice) ({ creatingOfflinePlaylist = true }) else null,
+                                    onCreatePlaylist = when {
+                                        isDevice -> ({ creatingOfflinePlaylist = true })
+                                        isDownloads -> ({ createDownloadCollectionMode = true })
+                                        else -> null
+                                    },
+                                    onCreateAlbum = if (isDownloads) ({ createDownloadCollectionMode = false }) else null,
+                                    onAddToCollection = if (isDownloads) ({ selected ->
+                                        if (selected.isNotEmpty()) addDownloadedSongsTarget = selected
+                                    }) else null,
                                 )
                             } else {
                                 null
@@ -4285,7 +4289,9 @@ private fun ShitMateApp(
                                         tint = MaterialTheme.colorScheme.onSurface,
                                     )
                                 }
-                                if (isReleaseDetail && releaseSongs.isNotEmpty()) {
+                                val isUserDownloadCollection = Downloads.recordIdOf(detail.browseId)
+                                    ?.let { savedCollections[it]?.userCreated == true } == true
+                                if (isReleaseDetail && (releaseSongs.isNotEmpty() || isUserDownloadCollection)) {
                                     // The page's own tracks, in the order the page
                                     // shows them, so the sheet has them already and
                                     // Play, Shuffle and Open are the buttons beside
@@ -4753,6 +4759,7 @@ private fun ShitMateApp(
                 // From the Cached songs folder, the cache's own copy is the
                 // download — the same as the row's download button there.
                 onDownload = {
+                    songActions = null
                     if (!fromPlayer && detail?.browseId == CACHE_FOLDER_BROWSE_ID) {
                         downloadFromCache(listOf(song))
                     } else {
@@ -4791,13 +4798,40 @@ private fun ShitMateApp(
                 },
                 onAddToPlaylist = {
                     songActions = null
-                    if (song.localUri != null && (song.videoId.startsWith("content://") || song.videoId.startsWith("file://"))) {
-                        offlinePlaylistTarget = song
-                    } else {
-                        viewModel.loadPlaylists()
-                        playlistTarget = song
+                    when {
+                        !fromPlayer && (
+                            detail?.browseId == "local:downloads" ||
+                                detail?.browseId?.let(Downloads::recordIdOf) != null
+                            ) ->
+                            addDownloadedSongsTarget = listOf(song)
+                        song.localUri != null && (song.videoId.startsWith("content://") || song.videoId.startsWith("file://")) ->
+                            offlinePlaylistTarget = song
+                        else -> {
+                            viewModel.loadPlaylists()
+                            playlistTarget = song
+                        }
                     }
                 },
+                onAddToDownloadCollection = if (
+                    song.videoId in savedDownloads &&
+                    (fromPlayer || (detail?.browseId != "local:downloads" && detail?.browseId?.let(Downloads::recordIdOf) == null))
+                ) {
+                    {
+                        songActions = null
+                        addDownloadedSongsTarget = listOf(song)
+                    }
+                } else {
+                    null
+                },
+                removeFromPlaylistLabel = detail?.browseId
+                    ?.takeIf { !fromPlayer }
+                    ?.let { Downloads.recordIdOf(it) }
+                    ?.let { savedCollections[it] }
+                    ?.let { collection ->
+                        stringResource(
+                            if (collection.playlist) R.string.remove_from_playlist else R.string.remove_from_album,
+                        )
+                    },
                 onRemoveFromPlaylist = editable?.let {
                     {
                         songActions = null
@@ -4809,6 +4843,14 @@ private fun ShitMateApp(
                         {
                             songActions = null
                             OfflinePlaylists.remove(id, song)
+                        }
+                    } ?: detail?.browseId
+                    ?.takeIf { !fromPlayer }
+                    ?.let { Downloads.recordIdOf(it) }
+                    ?.let { collectionId ->
+                        {
+                            songActions = null
+                            Downloads.removeSongFromCollection(collectionId, song.videoId)
                         }
                     } ?: detail?.browseId
                     ?.takeIf { id -> !fromPlayer && localPlaylists.any { it.browseId == id } }
@@ -5389,6 +5431,24 @@ private fun ShitMateApp(
             )
         }
 
+        DownloadCollectionsModalsHost(
+            createDownloadCollectionMode = createDownloadCollectionMode,
+            onDismissCreateCollection = { createDownloadCollectionMode = null },
+            downloadDestinationSongs = downloadDestinationSongs,
+            downloadDestinationPreferCache = downloadDestinationPreferCache,
+            onDismissDownloadDestination = {
+                downloadDestinationSongs = null
+                downloadDestinationPreferCache = false
+            },
+            onStartDownloadIntoCollections = { songs, collectionIds ->
+                startDownloadWithCollections(songs, null, collectionIds)
+            },
+            addDownloadedSongsTarget = addDownloadedSongsTarget,
+            onDismissAddDownloadedSongs = { addDownloadedSongsTarget = null },
+            savedCollections = savedCollections,
+            onNotice = showQueueNotice,
+        )
+
         if (showSpotifyImportDialog) {
             BackHandler { showSpotifyImportDialog = false }
             SpotifyImportAlert(
@@ -5475,12 +5535,18 @@ private fun ShitMateApp(
             // A playlist imported onto this device (signed out, or YouTube
             // refused it) is the user's to rename and delete as well.
             val importEditable = localPlaylists.firstOrNull { it.browseId == target.browseId }
+            val downloadedEditable = target.browseId
+                ?.let(Downloads::recordIdOf)
+                ?.let { savedCollections[it] }
+                ?.takeIf { it.userCreated }
             BrowseActionsMenu(
                 // The live answer, not the one the target was built with.
                 target = target.copy(
                     playlist = playlist ?: offlineEditable?.let {
                         UserPlaylist(playlistId = it.id, title = it.title, subtitle = "", thumbnailUrl = null)
                     } ?: importEditable?.let {
+                        UserPlaylist(playlistId = it.id, title = it.title, subtitle = "", thumbnailUrl = null)
+                    } ?: downloadedEditable?.let {
                         UserPlaylist(playlistId = it.id, title = it.title, subtitle = "", thumbnailUrl = null)
                     },
                 ),
@@ -5545,7 +5611,7 @@ private fun ShitMateApp(
                                     title = target.title,
                                     subtitle = target.subtitle,
                                     thumbnailUrl = target.thumbnailUrl,
-                                    playlist = target.type == BrowseType.PLAYLIST,
+                                    playlist = target.type != BrowseType.ALBUM,
                                 )
                             },
                     )
@@ -5607,6 +5673,12 @@ private fun ShitMateApp(
                         com.music.shitmate.data.spotify.LocalPlaylistStore.renamePlaylist(p.browseId, name.trim())
                         viewModel.retitleDetail(p.browseId, name.trim())
                     }
+                } ?: downloadedEditable?.let { col ->
+                    { name: String ->
+                        browseActions = null
+                        Downloads.renameCollection(col.id, name)
+                        viewModel.retitleDetail(Downloads.pageIdFor(col.id), name.trim())
+                    }
                 },
                 onReorder = playlist?.let { p ->
                     {
@@ -5653,10 +5725,18 @@ private fun ShitMateApp(
                         if (detail?.browseId == p.browseId) viewModel.closeDetail()
                         com.music.shitmate.data.spotify.LocalPlaylistStore.deletePlaylist(p.browseId)
                     }
+                } ?: downloadedEditable?.let { col ->
+                    {
+                        browseActions = null
+                        val pageId = Downloads.pageIdFor(col.id)
+                        if (detail?.browseId == pageId) viewModel.closeDetail()
+                        Downloads.forgetCollection(col.id)
+                    }
                 },
                 onDeleteDownload = target.downloadId?.let { id ->
                     {
                         browseActions = null
+                        if (detail?.browseId == Downloads.pageIdFor(id)) viewModel.closeDetail()
                         scope.launch { Downloads.deleteCollection(context, id) }
                     }
                 },
@@ -5972,405 +6052,494 @@ private fun ShitMateApp(
             )
         }
 
-        if (showListenBrainzLogin) {
-            var tokenInput by remember { mutableStateOf(listenBrainzToken) }
-            ListenBrainzTokenAlert(
-                hazeState = hazeState,
-                tokenInput = tokenInput,
-                onTokenInputChange = { tokenInput = it },
-                onSave = {
-                    AppSettings.setListenBrainzToken(tokenInput.trim())
-                    showListenBrainzLogin = false
-                },
-                onDismiss = { showListenBrainzLogin = false },
-            )
-        }
-
-        if (showLastfmLogin) {
-            var usernameInput by remember { mutableStateOf("") }
-            var passwordInput by remember { mutableStateOf("") }
-            var lastfmError by remember { mutableStateOf<String?>(null) }
-            var lastfmLoading by remember { mutableStateOf(false) }
-            LastfmLoginAlert(
-                hazeState = hazeState,
-                usernameInput = usernameInput,
-                onUsernameInputChange = { usernameInput = it },
-                passwordInput = passwordInput,
-                onPasswordInputChange = { passwordInput = it },
-                error = lastfmError,
-                loading = lastfmLoading,
-                onSignIn = {
-                    lastfmLoading = true
-                    lastfmError = null
-                    scope.launch {
-                        try {
-                            LastFM.initialize(
-                                apiKey = AppSettings.lastfmApiKey.value,
-                                secret = AppSettings.lastfmSecret.value,
-                            )
-                            LastFM.getMobileSession(usernameInput.trim(), passwordInput)
-                                .onSuccess { auth ->
-                                    AppSettings.setLastfmSessionKey(auth.session.key)
-                                    AppSettings.setLastfmUsername(auth.session.name)
-                                    AppSettings.setLastfmEnabled(true)
-                                    showLastfmLogin = false
-                                }
-                                .onFailure { e ->
-                                    lastfmError = e.message ?: context.getString(R.string.login_failed)
-                                }
-                        } catch (e: Exception) {
-                            lastfmError = e.message ?: context.getString(R.string.login_failed)
-                        } finally {
-                            lastfmLoading = false
-                        }
-                    }
-                },
-                onDismiss = { if (!lastfmLoading) showLastfmLogin = false },
-            )
-        }
-
-        if (showWebDavEditor) {
-            BackHandler { showWebDavEditor = false }
-            ServerEditorHost(
-                hazeState = hazeState,
-                title = stringResource(R.string.webdav),
-                description = stringResource(R.string.webdav_description),
-                fields = listOf(
-                    FieldConfig(
-                        initial = AppSettings.webdavUrl.value,
-                        placeholder = stringResource(R.string.webdav_server_url_hint),
-                        keyboardType = KeyboardType.Uri,
-                    ),
-                    FieldConfig(
-                        initial = AppSettings.webdavUsername.value,
-                        placeholder = stringResource(R.string.username),
-                    ),
-                    FieldConfig(
-                        initial = AppSettings.webdavPassword.value,
-                        placeholder = stringResource(R.string.password),
-                        keyboardType = KeyboardType.Password,
-                        isPassword = true,
-                    ),
-                ),
-                canSubmit = { it[0].isNotBlank() },
-                testFailedRes = R.string.webdav_test_failed,
-                onTest = { (url, username, password) ->
-                    com.music.shitmate.data.webdav.WebDavRepository.testConnection(
-                        url.trim(),
-                        username.trim(),
-                        password,
-                    )
-                },
-                onSave = { (url, username, password) ->
-                    AppSettings.setWebDavUrl(url.trim())
-                    AppSettings.setWebDavUsername(username.trim())
-                    AppSettings.setWebDavPassword(password)
-                    showWebDavEditor = false
-                },
-                onDismiss = { showWebDavEditor = false },
-            )
-        }
-
-        if (showSmbEditor) {
-            BackHandler { showSmbEditor = false }
-            ServerEditorHost(
-                hazeState = hazeState,
-                title = stringResource(R.string.smb),
-                description = stringResource(R.string.smb_description),
-                fields = listOf(
-                    FieldConfig(
-                        initial = AppSettings.smbHost.value,
-                        placeholder = stringResource(R.string.smb_server_hint),
-                        keyboardType = KeyboardType.Uri,
-                    ),
-                    FieldConfig(
-                        initial = AppSettings.smbShare.value,
-                        placeholder = stringResource(R.string.smb_share_hint),
-                    ),
-                    FieldConfig(
-                        initial = AppSettings.smbBasePath.value,
-                        placeholder = stringResource(R.string.smb_folder_hint),
-                    ),
-                    FieldConfig(
-                        initial = AppSettings.smbUsername.value,
-                        placeholder = stringResource(R.string.username),
-                    ),
-                    FieldConfig(
-                        initial = AppSettings.smbPassword.value,
-                        placeholder = stringResource(R.string.password),
-                        keyboardType = KeyboardType.Password,
-                        isPassword = true,
-                    ),
-                ),
-                canSubmit = { it[0].isNotBlank() && it[1].isNotBlank() },
-                testFailedRes = R.string.smb_test_failed,
-                onTest = { (host, share, folder, username, password) ->
-                    com.music.shitmate.data.smb.SmbRepository.testConnection(
-                        host.trim(),
-                        share.trim(),
-                        folder.trim(),
-                        username.trim(),
-                        password,
-                    )
-                },
-                onSave = { (host, share, folder, username, password) ->
-                    AppSettings.setSmbHost(host.trim())
-                    AppSettings.setSmbShare(share.trim())
-                    AppSettings.setSmbBasePath(folder.trim())
-                    AppSettings.setSmbUsername(username.trim())
-                    AppSettings.setSmbPassword(password)
-                    showSmbEditor = false
-                },
-                onDismiss = { showSmbEditor = false },
-            )
-        }
-
-        // A clash mid-upload, answered here so the scrim covers the tab bar
-        // and mini player like every other alert. Backing out is a skip —
-        // leaving the batch suspended on a dismissed dialog would hang the
-        // upload with no way to reach the question again.
-        val uploadConflict by com.music.shitmate.data.webdav.WebDavUploads.conflict.collectAsStateWithLifecycle()
-        uploadConflict?.let { req ->
-            var applyToAll by remember(req) { mutableStateOf(false) }
-            val answer: (com.music.shitmate.data.webdav.WebDavUploads.Choice) -> Unit = { choice ->
-                req.answer.complete(
-                    com.music.shitmate.data.webdav.WebDavUploads.Resolution(choice, applyToAll),
-                )
-            }
-            BackHandler { answer(com.music.shitmate.data.webdav.WebDavUploads.Choice.SKIP) }
-            WebDavConflictAlert(
-                hazeState = hazeState,
-                fileName = req.fileName,
-                showApplyToAll = req.remaining > 0,
-                applyToAll = applyToAll,
-                onApplyToAllChange = { applyToAll = it },
-                onOverwrite = { answer(com.music.shitmate.data.webdav.WebDavUploads.Choice.OVERWRITE) },
-                onKeepBoth = { answer(com.music.shitmate.data.webdav.WebDavUploads.Choice.KEEP_BOTH) },
-                onSkip = { answer(com.music.shitmate.data.webdav.WebDavUploads.Choice.SKIP) },
-                onDismiss = { answer(com.music.shitmate.data.webdav.WebDavUploads.Choice.SKIP) },
-            )
-        }
-
-        // ---- Discord sign-in (full screen WebView) ----
-        if (showDiscordLogin) {
-            BackHandler { showDiscordLogin = false }
-            Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
-                Column(Modifier.fillMaxSize()) {
-                    Row(
-                        Modifier
-                            .fillMaxWidth()
-                            .statusBarsPadding()
-                            .padding(horizontal = 8.dp, vertical = 4.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        IconButton(onClick = { showDiscordLogin = false }) {
-                            Icon(
-                                Icons.Rounded.Close,
-                                contentDescription = stringResource(R.string.close),
-                                tint = MaterialTheme.colorScheme.onBackground,
-                            )
-                        }
-                        Text(
-                            "Sign in to Discord",
-                            style = MaterialTheme.typography.titleMedium,
-                            color = MaterialTheme.colorScheme.onBackground,
-                        )
-                    }
-                    DiscordLoginScreen(
-                        onTokenCaptured = { token ->
-                            AppSettings.setDiscordToken(token)
-                            showDiscordLogin = false
-                        },
-                    )
-                }
-            }
-        }
-
-        // ---- Spotify sign-in (full screen WebView) ----
-        // Out here with Discord's rather than on the Spotify page itself: see
-        // SpotifyLoginScreen for what the blurred content tree does to a WebView.
-        if (showSpotifyLogin) {
-            BackHandler { showSpotifyLogin = false }
-            Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
-                Column(Modifier.fillMaxSize()) {
-                    Row(
-                        Modifier
-                            .fillMaxWidth()
-                            .statusBarsPadding()
-                            .padding(horizontal = 8.dp, vertical = 4.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        IconButton(onClick = { showSpotifyLogin = false }) {
-                            Icon(
-                                Icons.Rounded.Close,
-                                contentDescription = stringResource(R.string.close),
-                                tint = MaterialTheme.colorScheme.onBackground,
-                            )
-                        }
-                        Text(
-                            stringResource(R.string.spotify_sign_in),
-                            style = MaterialTheme.typography.titleMedium,
-                            color = MaterialTheme.colorScheme.onBackground,
-                        )
-                    }
-                    SpotifyLoginScreen(
-                        modifier = Modifier.navigationBarsPadding(),
-                        onConnected = { token ->
-                            AppSettings.setSpotifySpdcToken(token)
-                            showSpotifyLogin = false
-                        },
-                    )
-                }
-            }
-        }
-
-        if (showSpotifyCanvasAuth) {
-            BackHandler { showSpotifyCanvasAuth = false }
-            SpotifyCanvasAuthScreen(
-                onNavigateUp = { showSpotifyCanvasAuth = false }
-            )
-        }
-
-        discordDialog?.let { which ->
-            DiscordDialogHost(
-                which = which,
-                hazeState = hazeState,
-                onDismiss = { discordDialog = null },
-            )
-        }
-
-        // At the root with the source editor, and for the same two reasons: it
-        // is a haze card that has to sample the backdrop it is *not* inside,
-        // and a full-window scrim that has to be full-window.
-        if (editingPartyServer) {
-            PartyServerEditor(
-                hazeState = hazeState,
-                onDismiss = { editingPartyServer = false },
-            )
-        }
-
-        if (editingSignatureApi) {
-            SignatureApiEditor(
-                hazeState = hazeState,
-                onDismiss = { editingSignatureApi = false },
-            )
-        }
-
-        editingSource?.let { config ->
-            SourceEditorAlert(
-                hazeState = hazeState,
-                config = config,
-                onDismiss = { editingSource = null },
-                onSaved = { editingSource = null },
-                onDelete = {
-                    SourceRegistry.remove(config.id)
-                    editingSource = null
-                },
-                scope = scope,
-            )
-        }
-
-        choosingSourceQuality?.let { config ->
-            ChoiceAlert(
-                hazeState = hazeState,
-                title = stringResource(R.string.audio_quality),
-                message = null,
-                options = config.qualityOptions,
-                selected = config.activeQuality,
-                label = { it?.label.orEmpty() },
-                onSelect = { option ->
-                    // Off the stored config, not the one this list opened with:
-                    // a probe may have refreshed it since.
-                    SourceRegistry.config(config.id)?.let {
-                        SourceRegistry.update(it.copy(pickedQuality = option?.value))
-                    }
-                    choosingSourceQuality = null
-                },
-                onDismiss = { choosingSourceQuality = null },
-            )
-        }
-
-        if (confirmJioSaavn) {
-            ConfirmationAlert(
-                hazeState = hazeState,
-                title = stringResource(R.string.enable_jiosaavn),
-                description = stringResource(R.string.jiosaavn_mismatch_warning),
-                confirmLabel = stringResource(R.string.enable_anyway),
-                onConfirm = {
-                    SourceRegistry.configs.value
-                        .firstOrNull { it.kind == SourceKind.JIOSAAVN }
-                        ?.let { SourceRegistry.setEnabled(it.id, true) }
-                    confirmJioSaavn = false
-                },
-                onDismiss = { confirmJioSaavn = false },
-            )
-        }
-
-        confirmBitPerfect?.let { mode ->
-            ConfirmationAlert(
-                hazeState = hazeState,
-                title = stringResource(R.string.bit_perfect_confirm_title),
-                description = stringResource(R.string.bit_perfect_confirm_message),
-                confirmLabel = stringResource(R.string.enable),
-                onConfirm = {
-                    AppSettings.setBitPerfectMode(mode)
-                    confirmBitPerfect = null
-                },
-                onDismiss = { confirmBitPerfect = null },
-            )
-        }
-
-        // Google Drive backup's questions; see DriveBackupAlertsHost.
-        DriveBackupAlertsHost(
-            alerts = driveAlerts,
+        RootOverlayDialogsHost(
             hazeState = hazeState,
-            // Back to the backup page, where the bar shows the restore running.
-            onRestoreStarted = { if (navigator.visibleRoute() == AppRoute.DriveDevices) navigator.pop() },
+            scope = scope,
+            listenBrainzToken = listenBrainzToken,
+            showListenBrainzLogin = showListenBrainzLogin,
+            onDismissListenBrainz = { showListenBrainzLogin = false },
+            showLastfmLogin = showLastfmLogin,
+            onDismissLastfm = { showLastfmLogin = false },
+            showWebDavEditor = showWebDavEditor,
+            onDismissWebDav = { showWebDavEditor = false },
+            showSmbEditor = showSmbEditor,
+            onDismissSmb = { showSmbEditor = false },
+            showDiscordLogin = showDiscordLogin,
+            onDismissDiscordLogin = { showDiscordLogin = false },
+            showSpotifyLogin = showSpotifyLogin,
+            onDismissSpotifyLogin = { showSpotifyLogin = false },
+            showSpotifyCanvasAuth = showSpotifyCanvasAuth,
+            onDismissSpotifyCanvasAuth = { showSpotifyCanvasAuth = false },
+            discordDialog = discordDialog,
+            onDismissDiscordDialog = { discordDialog = null },
+            editingPartyServer = editingPartyServer,
+            onDismissPartyServer = { editingPartyServer = false },
+            editingSignatureApi = editingSignatureApi,
+            onDismissSignatureApi = { editingSignatureApi = false },
+            editingSource = editingSource,
+            onDismissEditingSource = { editingSource = null },
+            choosingSourceQuality = choosingSourceQuality,
+            onDismissSourceQuality = { choosingSourceQuality = null },
+            confirmJioSaavn = confirmJioSaavn,
+            onDismissConfirmJioSaavn = { confirmJioSaavn = false },
+            confirmBitPerfect = confirmBitPerfect,
+            onDismissConfirmBitPerfect = { confirmBitPerfect = null },
+            driveAlerts = driveAlerts,
+            onDriveRestoreStarted = { if (navigator.visibleRoute() == AppRoute.DriveDevices) navigator.pop() },
+            confirmFixedVolume = confirmFixedVolume,
+            onDismissConfirmFixedVolume = { confirmFixedVolume = false },
+            blockedAddonSong = blockedAddonSong,
+            onDismissBlockedAddonSong = { blockedAddonSong = null },
+            addonLeftOutOfDownload = addonLeftOutOfDownload,
+            onDismissAddonLeftOut = { addonLeftOutOfDownload = null },
+            addonAlertInOwnWindow = playerRaised || songActions != null || browseActions != null,
         )
 
-        if (confirmFixedVolume) {
-            ConfirmationAlert(
-                hazeState = hazeState,
-                title = stringResource(R.string.usb_allow_fixed_volume_confirm_title),
-                description = stringResource(R.string.usb_allow_fixed_volume_confirm_message),
-                confirmLabel = stringResource(R.string.enable),
-                onConfirm = {
-                    AppSettings.setUsbAllowFixedVolume(true)
-                    confirmFixedVolume = false
-                },
-                onDismiss = { confirmFixedVolume = false },
+    }
+}
+
+@Composable
+private fun RootOverlayDialogsHost(
+    hazeState: HazeState,
+    scope: kotlinx.coroutines.CoroutineScope,
+    listenBrainzToken: String,
+    showListenBrainzLogin: Boolean,
+    onDismissListenBrainz: () -> Unit,
+    showLastfmLogin: Boolean,
+    onDismissLastfm: () -> Unit,
+    showWebDavEditor: Boolean,
+    onDismissWebDav: () -> Unit,
+    showSmbEditor: Boolean,
+    onDismissSmb: () -> Unit,
+    showDiscordLogin: Boolean,
+    onDismissDiscordLogin: () -> Unit,
+    showSpotifyLogin: Boolean,
+    onDismissSpotifyLogin: () -> Unit,
+    showSpotifyCanvasAuth: Boolean,
+    onDismissSpotifyCanvasAuth: () -> Unit,
+    discordDialog: DiscordDialog?,
+    onDismissDiscordDialog: () -> Unit,
+    editingPartyServer: Boolean,
+    onDismissPartyServer: () -> Unit,
+    editingSignatureApi: Boolean,
+    onDismissSignatureApi: () -> Unit,
+    editingSource: SourceConfig?,
+    onDismissEditingSource: () -> Unit,
+    choosingSourceQuality: SourceConfig?,
+    onDismissSourceQuality: () -> Unit,
+    confirmJioSaavn: Boolean,
+    onDismissConfirmJioSaavn: () -> Unit,
+    confirmBitPerfect: BitPerfectMode?,
+    onDismissConfirmBitPerfect: () -> Unit,
+    driveAlerts: DriveBackupAlerts,
+    onDriveRestoreStarted: () -> Unit,
+    confirmFixedVolume: Boolean,
+    onDismissConfirmFixedVolume: () -> Unit,
+    blockedAddonSong: com.music.shitmate.data.model.Song?,
+    onDismissBlockedAddonSong: () -> Unit,
+    addonLeftOutOfDownload: Pair<String, SourceRegistry.DownloadExclusion>?,
+    onDismissAddonLeftOut: () -> Unit,
+    addonAlertInOwnWindow: Boolean,
+) {
+    val context = LocalContext.current
+
+    if (showListenBrainzLogin) {
+        var tokenInput by remember { mutableStateOf(listenBrainzToken) }
+        ListenBrainzTokenAlert(
+            hazeState = hazeState,
+            tokenInput = tokenInput,
+            onTokenInputChange = { tokenInput = it },
+            onSave = {
+                AppSettings.setListenBrainzToken(tokenInput.trim())
+                onDismissListenBrainz()
+            },
+            onDismiss = onDismissListenBrainz,
+        )
+    }
+
+    if (showLastfmLogin) {
+        var usernameInput by remember { mutableStateOf("") }
+        var passwordInput by remember { mutableStateOf("") }
+        var lastfmError by remember { mutableStateOf<String?>(null) }
+        var lastfmLoading by remember { mutableStateOf(false) }
+        LastfmLoginAlert(
+            hazeState = hazeState,
+            usernameInput = usernameInput,
+            onUsernameInputChange = { usernameInput = it },
+            passwordInput = passwordInput,
+            onPasswordInputChange = { passwordInput = it },
+            error = lastfmError,
+            loading = lastfmLoading,
+            onSignIn = {
+                lastfmLoading = true
+                lastfmError = null
+                scope.launch {
+                    try {
+                        LastFM.initialize(
+                            apiKey = AppSettings.lastfmApiKey.value,
+                            secret = AppSettings.lastfmSecret.value,
+                        )
+                        LastFM.getMobileSession(usernameInput.trim(), passwordInput)
+                            .onSuccess { auth ->
+                                AppSettings.setLastfmSessionKey(auth.session.key)
+                                AppSettings.setLastfmUsername(auth.session.name)
+                                AppSettings.setLastfmEnabled(true)
+                                onDismissLastfm()
+                            }
+                            .onFailure { e ->
+                                lastfmError = e.message ?: context.getString(R.string.login_failed)
+                            }
+                    } catch (e: Exception) {
+                        lastfmError = e.message ?: context.getString(R.string.login_failed)
+                    } finally {
+                        lastfmLoading = false
+                    }
+                }
+            },
+            onDismiss = { if (!lastfmLoading) onDismissLastfm() },
+        )
+    }
+
+    if (showWebDavEditor) {
+        BackHandler(onBack = onDismissWebDav)
+        ServerEditorHost(
+            hazeState = hazeState,
+            title = stringResource(R.string.webdav),
+            description = stringResource(R.string.webdav_description),
+            fields = listOf(
+                FieldConfig(
+                    initial = AppSettings.webdavUrl.value,
+                    placeholder = stringResource(R.string.webdav_server_url_hint),
+                    keyboardType = KeyboardType.Uri,
+                ),
+                FieldConfig(
+                    initial = AppSettings.webdavUsername.value,
+                    placeholder = stringResource(R.string.username),
+                ),
+                FieldConfig(
+                    initial = AppSettings.webdavPassword.value,
+                    placeholder = stringResource(R.string.password),
+                    keyboardType = KeyboardType.Password,
+                    isPassword = true,
+                ),
+            ),
+            canSubmit = { it[0].isNotBlank() },
+            testFailedRes = R.string.webdav_test_failed,
+            onTest = { (url, username, password) ->
+                com.music.shitmate.data.webdav.WebDavRepository.testConnection(
+                    url.trim(),
+                    username.trim(),
+                    password,
+                )
+            },
+            onSave = { (url, username, password) ->
+                AppSettings.setWebDavUrl(url.trim())
+                AppSettings.setWebDavUsername(username.trim())
+                AppSettings.setWebDavPassword(password)
+                onDismissWebDav()
+            },
+            onDismiss = onDismissWebDav,
+        )
+    }
+
+    if (showSmbEditor) {
+        BackHandler(onBack = onDismissSmb)
+        ServerEditorHost(
+            hazeState = hazeState,
+            title = stringResource(R.string.smb),
+            description = stringResource(R.string.smb_description),
+            fields = listOf(
+                FieldConfig(
+                    initial = AppSettings.smbHost.value,
+                    placeholder = stringResource(R.string.smb_server_hint),
+                    keyboardType = KeyboardType.Uri,
+                ),
+                FieldConfig(
+                    initial = AppSettings.smbShare.value,
+                    placeholder = stringResource(R.string.smb_share_hint),
+                ),
+                FieldConfig(
+                    initial = AppSettings.smbBasePath.value,
+                    placeholder = stringResource(R.string.smb_folder_hint),
+                ),
+                FieldConfig(
+                    initial = AppSettings.smbUsername.value,
+                    placeholder = stringResource(R.string.username),
+                ),
+                FieldConfig(
+                    initial = AppSettings.smbPassword.value,
+                    placeholder = stringResource(R.string.password),
+                    keyboardType = KeyboardType.Password,
+                    isPassword = true,
+                ),
+            ),
+            canSubmit = { it[0].isNotBlank() && it[1].isNotBlank() },
+            testFailedRes = R.string.smb_test_failed,
+            onTest = { (host, share, folder, username, password) ->
+                com.music.shitmate.data.smb.SmbRepository.testConnection(
+                    host.trim(),
+                    share.trim(),
+                    folder.trim(),
+                    username.trim(),
+                    password,
+                )
+            },
+            onSave = { (host, share, folder, username, password) ->
+                AppSettings.setSmbHost(host.trim())
+                AppSettings.setSmbShare(share.trim())
+                AppSettings.setSmbBasePath(folder.trim())
+                AppSettings.setSmbUsername(username.trim())
+                AppSettings.setSmbPassword(password)
+                onDismissSmb()
+            },
+            onDismiss = onDismissSmb,
+        )
+    }
+
+    // A clash mid-upload, answered here so the scrim covers the tab bar
+    // and mini player like every other alert. Backing out is a skip —
+    // leaving the batch suspended on a dismissed dialog would hang the
+    // upload with no way to reach the question again.
+    val uploadConflict by com.music.shitmate.data.webdav.WebDavUploads.conflict.collectAsStateWithLifecycle()
+    uploadConflict?.let { req ->
+        var applyToAll by remember(req) { mutableStateOf(false) }
+        val answer: (com.music.shitmate.data.webdav.WebDavUploads.Choice) -> Unit = { choice ->
+            req.answer.complete(
+                com.music.shitmate.data.webdav.WebDavUploads.Resolution(choice, applyToAll),
             )
         }
+        BackHandler { answer(com.music.shitmate.data.webdav.WebDavUploads.Choice.SKIP) }
+        WebDavConflictAlert(
+            hazeState = hazeState,
+            fileName = req.fileName,
+            showApplyToAll = req.remaining > 0,
+            applyToAll = applyToAll,
+            onApplyToAllChange = { applyToAll = it },
+            onOverwrite = { answer(com.music.shitmate.data.webdav.WebDavUploads.Choice.OVERWRITE) },
+            onKeepBoth = { answer(com.music.shitmate.data.webdav.WebDavUploads.Choice.KEEP_BOTH) },
+            onSkip = { answer(com.music.shitmate.data.webdav.WebDavUploads.Choice.SKIP) },
+            onDismiss = { answer(com.music.shitmate.data.webdav.WebDavUploads.Choice.SKIP) },
+        )
+    }
 
-        // Over the page and its frosted bars, under nothing but the alerts.
-        DacVolumeHud(hazeState)
-
-        blockedAddonSong?.let { song ->
-            AddonBlockedAlert(
-                hazeState = hazeState,
-                song = song,
-                onDismiss = { blockedAddonSong = null },
-            )
+    // ---- Discord sign-in (full screen WebView) ----
+    if (showDiscordLogin) {
+        BackHandler(onBack = onDismissDiscordLogin)
+        Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
+            Column(Modifier.fillMaxSize()) {
+                Row(
+                    Modifier
+                        .fillMaxWidth()
+                        .statusBarsPadding()
+                        .padding(horizontal = 8.dp, vertical = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    IconButton(onClick = onDismissDiscordLogin) {
+                        Icon(
+                            Icons.Rounded.Close,
+                            contentDescription = stringResource(R.string.close),
+                            tint = MaterialTheme.colorScheme.onBackground,
+                        )
+                    }
+                    Text(
+                        "Sign in to Discord",
+                        style = MaterialTheme.typography.titleMedium,
+                        color = MaterialTheme.colorScheme.onBackground,
+                    )
+                }
+                DiscordLoginScreen(
+                    onTokenCaptured = { token ->
+                        AppSettings.setDiscordToken(token)
+                        onDismissDiscordLogin()
+                    },
+                )
+            }
         }
+    }
 
-        addonLeftOutOfDownload?.let { (addon, why) ->
-            InfoAlert(
-                hazeState = hazeState,
-                title = stringResource(R.string.download_addon_left_out_title, addon),
-                description = when (why) {
-                    SourceRegistry.DownloadExclusion.DOWNLOADS_NOT_ALLOWED ->
-                        stringResource(R.string.download_addon_not_allowed, addon)
-                    SourceRegistry.DownloadExclusion.NEEDS_LOSSLESS_OUTPUT ->
-                        stringResource(R.string.download_addon_needs_lossless_output, addon)
-                },
-                onDismiss = { addonLeftOutOfDownload = null },
-                // A download can be asked for from the player or from either
-                // menu, and each is a window of its own over this one. Drawn
-                // here, the alert opened behind whichever it was.
-                inOwnWindow = playerRaised || songActions != null || browseActions != null,
-            )
+    // ---- Spotify sign-in (full screen WebView) ----
+    // Out here with Discord's rather than on the Spotify page itself: see
+    // SpotifyLoginScreen for what the blurred content tree does to a WebView.
+    if (showSpotifyLogin) {
+        BackHandler(onBack = onDismissSpotifyLogin)
+        Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
+            Column(Modifier.fillMaxSize()) {
+                Row(
+                    Modifier
+                        .fillMaxWidth()
+                        .statusBarsPadding()
+                        .padding(horizontal = 8.dp, vertical = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    IconButton(onClick = onDismissSpotifyLogin) {
+                        Icon(
+                            Icons.Rounded.Close,
+                            contentDescription = stringResource(R.string.close),
+                            tint = MaterialTheme.colorScheme.onBackground,
+                        )
+                    }
+                    Text(
+                        stringResource(R.string.spotify_sign_in),
+                        style = MaterialTheme.typography.titleMedium,
+                        color = MaterialTheme.colorScheme.onBackground,
+                    )
+                }
+                SpotifyLoginScreen(
+                    modifier = Modifier.navigationBarsPadding(),
+                    onConnected = { token ->
+                        AppSettings.setSpotifySpdcToken(token)
+                        onDismissSpotifyLogin()
+                    },
+                )
+            }
         }
+    }
 
+    if (showSpotifyCanvasAuth) {
+        BackHandler(onBack = onDismissSpotifyCanvasAuth)
+        SpotifyCanvasAuthScreen(
+            onNavigateUp = onDismissSpotifyCanvasAuth,
+        )
+    }
+
+    discordDialog?.let { which ->
+        DiscordDialogHost(
+            which = which,
+            hazeState = hazeState,
+            onDismiss = onDismissDiscordDialog,
+        )
+    }
+
+    // At the root with the source editor, and for the same two reasons: it
+    // is a haze card that has to sample the backdrop it is *not* inside,
+    // and a full-window scrim that has to be full-window.
+    if (editingPartyServer) {
+        PartyServerEditor(
+            hazeState = hazeState,
+            onDismiss = onDismissPartyServer,
+        )
+    }
+
+    if (editingSignatureApi) {
+        SignatureApiEditor(
+            hazeState = hazeState,
+            onDismiss = onDismissSignatureApi,
+        )
+    }
+
+    editingSource?.let { config ->
+        SourceEditorAlert(
+            hazeState = hazeState,
+            config = config,
+            onDismiss = onDismissEditingSource,
+            onSaved = onDismissEditingSource,
+            onDelete = {
+                SourceRegistry.remove(config.id)
+                onDismissEditingSource()
+            },
+            scope = scope,
+        )
+    }
+
+    choosingSourceQuality?.let { config ->
+        ChoiceAlert(
+            hazeState = hazeState,
+            title = stringResource(R.string.audio_quality),
+            message = null,
+            options = config.qualityOptions,
+            selected = config.activeQuality,
+            label = { it?.label.orEmpty() },
+            onSelect = { option ->
+                // Off the stored config, not the one this list opened with:
+                // a probe may have refreshed it since.
+                SourceRegistry.config(config.id)?.let {
+                    SourceRegistry.update(it.copy(pickedQuality = option?.value))
+                }
+                onDismissSourceQuality()
+            },
+            onDismiss = onDismissSourceQuality,
+        )
+    }
+
+    if (confirmJioSaavn) {
+        ConfirmationAlert(
+            hazeState = hazeState,
+            title = stringResource(R.string.enable_jiosaavn),
+            description = stringResource(R.string.jiosaavn_mismatch_warning),
+            confirmLabel = stringResource(R.string.enable_anyway),
+            onConfirm = {
+                SourceRegistry.configs.value
+                    .firstOrNull { it.kind == SourceKind.JIOSAAVN }
+                    ?.let { SourceRegistry.setEnabled(it.id, true) }
+                onDismissConfirmJioSaavn()
+            },
+            onDismiss = onDismissConfirmJioSaavn,
+        )
+    }
+
+    confirmBitPerfect?.let { mode ->
+        ConfirmationAlert(
+            hazeState = hazeState,
+            title = stringResource(R.string.bit_perfect_confirm_title),
+            description = stringResource(R.string.bit_perfect_confirm_message),
+            confirmLabel = stringResource(R.string.enable),
+            onConfirm = {
+                AppSettings.setBitPerfectMode(mode)
+                onDismissConfirmBitPerfect()
+            },
+            onDismiss = onDismissConfirmBitPerfect,
+        )
+    }
+
+    // Google Drive backup's questions; see DriveBackupAlertsHost.
+    DriveBackupAlertsHost(
+        alerts = driveAlerts,
+        hazeState = hazeState,
+        // Back to the backup page, where the bar shows the restore running.
+        onRestoreStarted = onDriveRestoreStarted,
+    )
+
+    if (confirmFixedVolume) {
+        ConfirmationAlert(
+            hazeState = hazeState,
+            title = stringResource(R.string.usb_allow_fixed_volume_confirm_title),
+            description = stringResource(R.string.usb_allow_fixed_volume_confirm_message),
+            confirmLabel = stringResource(R.string.enable),
+            onConfirm = {
+                AppSettings.setUsbAllowFixedVolume(true)
+                onDismissConfirmFixedVolume()
+            },
+            onDismiss = onDismissConfirmFixedVolume,
+        )
+    }
+
+    // Over the page and its frosted bars, under nothing but the alerts.
+    DacVolumeHud(hazeState)
+
+    blockedAddonSong?.let { song ->
+        AddonBlockedAlert(
+            hazeState = hazeState,
+            song = song,
+            onDismiss = onDismissBlockedAddonSong,
+        )
+    }
+
+    addonLeftOutOfDownload?.let { (addon, why) ->
+        InfoAlert(
+            hazeState = hazeState,
+            title = stringResource(R.string.download_addon_left_out_title, addon),
+            description = when (why) {
+                SourceRegistry.DownloadExclusion.DOWNLOADS_NOT_ALLOWED ->
+                    stringResource(R.string.download_addon_not_allowed, addon)
+                SourceRegistry.DownloadExclusion.NEEDS_LOSSLESS_OUTPUT ->
+                    stringResource(R.string.download_addon_needs_lossless_output, addon)
+            },
+            onDismiss = onDismissAddonLeftOut,
+            // A download can be asked for from the player or from either
+            // menu, and each is a window of its own over this one. Drawn
+            // here, the alert opened behind whichever it was.
+            inOwnWindow = addonAlertInOwnWindow,
+        )
     }
 }
 

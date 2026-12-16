@@ -1509,5 +1509,26 @@
     <string name="replay_year_summary_minutes">Minutes listened</string>
     <string name="replay_year_mute">Mute the story</string>
     <string name="replay_year_unmute">Unmute the story</string>
+
+    <!-- Custom downloaded albums & playlists -->
+    <string name="new_album">New album</string>
+    <string name="downloaded_album">Downloaded album</string>
+    <string name="no_local_playlists">No playlists yet. Create one or download a complete playlist and it will appear here.</string>
+    <string name="downloaded_collection_empty">No songs here yet. Download or add songs to fill it.</string>
+    <string name="add_to_album_or_playlist">Add to album or playlist</string>
+    <string name="remove_from_album">Remove from album</string>
+    <string name="download_destination_title">Download to…</string>
+    <string name="download_to_downloads_only">Downloads only</string>
+    <string name="download_to_downloads_only_subtitle">Save without adding to an album or playlist</string>
+    <string name="create_album_or_playlist">Create album or playlist</string>
+    <string name="collection_type_album">Album</string>
+    <string name="collection_type_playlist">Playlist</string>
+    <string name="collection_name_placeholder">Name</string>
+    <string name="select_downloaded_songs_optional">Select downloaded songs (optional)</string>
+    <string name="added_to_collection_notice">Added to %1$s</string>
+    <string name="removed_from_collection_notice">Removed from %1$s</string>
+    <string name="download_into_selected_plural">Download to %1$d collections</string>
+    <string name="add_to_selected_plural">Add to %1$d collections</string>
+    <string name="remove_collection_only">Remove from list (keep songs)</string>
 </resources>
 

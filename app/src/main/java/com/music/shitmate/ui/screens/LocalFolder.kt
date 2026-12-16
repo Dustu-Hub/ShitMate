@@ -23,6 +23,7 @@ import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.PlaylistAdd
 import androidx.compose.material.icons.automirrored.rounded.QueueMusic
 import androidx.compose.material.icons.rounded.Album
 import androidx.compose.material.icons.rounded.Check
@@ -147,6 +148,10 @@ class LocalFolder(
     val playlists: List<LocalGroup> = emptyList(),
     /** Puts "New playlist" at the head of the Playlists tab. */
     val onCreatePlaylist: (() -> Unit)? = null,
+    /** Downloads only: puts "New album" at the head of the Albums tab (and Downloads quick actions). */
+    val onCreateAlbum: (() -> Unit)? = null,
+    /** Downloads only: adds the selected downloaded songs to an album or playlist. */
+    val onAddToCollection: ((List<Song>) -> Unit)? = null,
 )
 
 enum class LocalFolderTab {
@@ -164,6 +169,9 @@ enum class LocalFolderTab {
     companion object {
         /** Every folder's: the three readings any set of tracks has. */
         val BASIC = listOf(SONGS, ARTISTS, ALBUMS)
+
+        /** Downloads: adds a dedicated Playlists tab beside Albums. */
+        val DOWNLOADS = listOf(SONGS, ARTISTS, ALBUMS, PLAYLISTS)
 
         /** Local Music's: the whole device, so its playlists and directories too. */
         val DEVICE = entries.toList()
@@ -242,7 +250,10 @@ fun rememberLocalFolderGroups(
         LocalFolderTab.SONGS -> emptyList()
         LocalFolderTab.ARTISTS -> LocalGroups.artistsOf(browseId, songs).filter { it.matches() }
         LocalFolderTab.ALBUMS -> LocalGroups.albumsOf(browseId, songs, folder.collections).filter { it.matches() }
-        LocalFolderTab.PLAYLISTS -> folder.playlists.filter { it.matches() }
+        LocalFolderTab.PLAYLISTS -> (
+            if (browseId == "local:downloads") LocalGroups.playlistsOf(folder.collections)
+            else folder.playlists
+            ).filter { it.matches() }
         LocalFolderTab.FOLDERS -> LocalGroups.foldersOf(browseId, songs).filter { it.matches() }
     }
 }
@@ -279,12 +290,52 @@ internal fun LazyListScope.localFolderItems(
         )
     }
 
+    if (state.tab == LocalFolderTab.SONGS && query.isBlank() &&
+        (folder.onCreateAlbum != null || folder.onCreatePlaylist != null)
+    ) {
+        item(key = "folder-create-collection-actions") {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = PAGE_GUTTER)
+                    .padding(bottom = 10.dp),
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                folder.onCreateAlbum?.let { createAlbum ->
+                    QuickCreatePill(
+                        label = stringResource(R.string.new_album),
+                        palette = palette,
+                        onClick = createAlbum,
+                        modifier = Modifier.weight(1f),
+                    )
+                }
+                folder.onCreatePlaylist?.let { createPlaylist ->
+                    QuickCreatePill(
+                        label = stringResource(R.string.new_playlist),
+                        palette = palette,
+                        onClick = createPlaylist,
+                        modifier = Modifier.weight(1f),
+                    )
+                }
+            }
+        }
+    }
+
+    if (state.tab == LocalFolderTab.ALBUMS && query.isBlank()) {
+        folder.onCreateAlbum?.let { create ->
+            item(key = "folder-new-album") {
+                NewCollectionRow(stringResource(R.string.new_album), palette, onClick = create)
+                FolderDivider(palette)
+            }
+        }
+    }
+
     // Ahead of the list rather than in the top bar: making a playlist is the
     // one thing this tab is for before there is anything on it.
     if (state.tab == LocalFolderTab.PLAYLISTS && query.isBlank()) {
         folder.onCreatePlaylist?.let { create ->
             item(key = "folder-new-playlist") {
-                NewPlaylistRow(palette, onClick = create)
+                NewCollectionRow(stringResource(R.string.new_playlist), palette, onClick = create)
                 FolderDivider(palette)
             }
         }
@@ -302,6 +353,8 @@ internal fun LazyListScope.localFolderItems(
                     stringResource(R.string.nothing_matches, query)
                 } else if (state.tab == LocalFolderTab.ALBUMS) {
                     stringResource(R.string.no_local_albums)
+                } else if (state.tab == LocalFolderTab.PLAYLISTS) {
+                    stringResource(R.string.no_local_playlists)
                 } else if (state.tab == LocalFolderTab.FOLDERS) {
                     stringResource(R.string.no_local_folders)
                 } else {
@@ -324,7 +377,11 @@ internal fun LazyListScope.localFolderItems(
         if (state.selecting && group.type != BrowseType.OTHER) state.toggle(group) else folder.onOpenGroup(group)
     }
     val groupHold: (LocalGroup) -> Unit = { group ->
-        if (folder.selectable && group.type != BrowseType.OTHER) state.select(group) else folder.onGroupLongPress(group)
+        if (folder.selectable && group.type != BrowseType.OTHER && group.songs.isNotEmpty()) {
+            state.select(group)
+        } else {
+            folder.onGroupLongPress(group)
+        }
     }
 
     val isCurrentRow = playingRowMatcher(songs, currentSong)
@@ -415,7 +472,7 @@ private fun LocalFolderTab.label(): String = stringResource(
 )
 
 @Composable
-private fun NewPlaylistRow(palette: ArtworkPalette, onClick: () -> Unit) {
+private fun NewCollectionRow(label: String, palette: ArtworkPalette, onClick: () -> Unit) {
     val shape = RoundedCornerShape(8.dp)
     Row(
         modifier = Modifier
@@ -440,10 +497,43 @@ private fun NewPlaylistRow(palette: ArtworkPalette, onClick: () -> Unit) {
         }
         Spacer(Modifier.width(16.dp))
         Text(
-            text = stringResource(R.string.new_playlist),
+            text = label,
             style = MaterialTheme.typography.titleMedium,
             color = palette.onBackground,
             modifier = Modifier.weight(1f),
+        )
+    }
+}
+
+@Composable
+private fun QuickCreatePill(
+    label: String,
+    palette: ArtworkPalette,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    Row(
+        modifier = modifier
+            .clip(RoundedCornerShape(10.dp))
+            .background(palette.accent.copy(alpha = 0.14f))
+            .clickable(onClick = onClick)
+            .padding(horizontal = 12.dp, vertical = 10.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.Center,
+    ) {
+        Icon(
+            ShitMateIcons.Plus,
+            contentDescription = null,
+            tint = palette.accent,
+            modifier = Modifier.size(18.dp),
+        )
+        Spacer(Modifier.width(6.dp))
+        Text(
+            text = label,
+            style = MaterialTheme.typography.labelLarge,
+            color = palette.accent,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
         )
     }
 }
@@ -842,6 +932,15 @@ internal fun LocalFolderSelectionBar(
             color = if (dark) Color.White else MaterialTheme.colorScheme.onSurfaceVariant,
             modifier = Modifier.weight(1f),
         )
+        folder.onAddToCollection?.let { addTo ->
+            SelectionAction(
+                icon = Icons.AutoMirrored.Rounded.PlaylistAdd,
+                label = stringResource(R.string.add_to_playlist),
+                color = MaterialTheme.colorScheme.primary,
+                enabled = count > 0,
+                onClick = { addTo(chosen()) },
+            )
+        }
         folder.onUpload?.let { upload ->
             SelectionAction(
                 icon = Icons.Rounded.FileUpload,

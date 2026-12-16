@@ -338,4 +338,46 @@ class DownloadSessionTest {
         // A prefix with nothing behind it names no record.
         assertNull(Downloads.recordIdOf(Downloads.PLAYLIST_PREFIX))
     }
+
+    @Test
+    fun `custom downloaded album and playlist survive empty state and support add, rename, remove`() {
+        val customAlbum = Downloads.createCustomCollection("Favorites Album", playlist = false)!!
+        val customPlaylist = Downloads.createCustomCollection("Gym Mix", playlist = true, listOf(onDisk("x")))!!
+
+        assertTrue(customAlbum.userCreated)
+        assertTrue(customPlaylist.userCreated)
+
+        val visibleEmpty = Downloads.collectionsAmong(listOf(onDisk("x"), onDisk("y")))
+        assertEquals(listOf("Favorites Album", "Gym Mix"), visibleEmpty.map { it.title })
+        assertEquals(emptyList<String>(), visibleEmpty[0].songs.map { it.videoId })
+        assertEquals(listOf("x"), visibleEmpty[1].songs.map { it.videoId })
+
+        Downloads.addSongsToCollections(listOf(customAlbum.id, customPlaylist.id), listOf(onDisk("y")))
+        Downloads.renameCollection(customAlbum.id, "Workout Album")
+        Downloads.removeSongFromCollection(customPlaylist.id, "x")
+
+        val updated = Downloads.collectionsAmong(listOf(onDisk("x"), onDisk("y")))
+        val renamedAlbum = updated.first { it.id == customAlbum.id }
+        val updatedPlaylist = updated.first { it.id == customPlaylist.id }
+        assertEquals("Workout Album", renamedAlbum.title)
+        assertEquals(listOf("y"), renamedAlbum.songs.map { it.videoId })
+        assertEquals(listOf("y"), updatedPlaylist.songs.map { it.videoId })
+    }
+
+    @Test
+    fun `downloading multiple full playlists automatically creates distinct playlists`() {
+        Downloads.rememberCollection(
+            DownloadTarget(id = "VLPL_FIRST", title = "Road Trip", playlist = true),
+            listOf(onDisk("a"), onDisk("b")),
+        )
+        Downloads.rememberCollection(
+            DownloadTarget(id = "VLPL_SECOND", title = "Chill Vibes", playlist = true),
+            listOf(onDisk("c")),
+        )
+
+        val found = Downloads.collectionsAmong(listOf(onDisk("a"), onDisk("b"), onDisk("c")))
+        assertEquals(2, found.size)
+        assertTrue(found.all { it.playlist })
+        assertEquals(listOf("Chill Vibes", "Road Trip"), found.map { it.title })
+    }
 }

@@ -97,4 +97,31 @@ class LocalGroupsTest {
         // The page reads the same rows back off a fresh listing.
         assertEquals(listOf("a", "b"), LocalGroups.songsOf(rock.browseId, tracks).map { it.videoId })
     }
+
+    @Test
+    fun albumsOf_excludesPlaylists_and_playlistsOf_listsDownloadedPlaylists() {
+        val tracks = listOf(song("a", "A", album = null), song("b", "B", album = "Album One"))
+        val albumCol = DownloadedCollection(
+            id = "MPREb_1",
+            title = "Album One",
+            subtitle = "Artist",
+            thumbnailUrl = null,
+            playlist = false,
+            songs = listOf(tracks[1]),
+        )
+        val playlistCol = DownloadedCollection(
+            id = "VLPL_1",
+            title = "Focus Mix",
+            subtitle = "",
+            thumbnailUrl = null,
+            playlist = true,
+            songs = listOf(tracks[0]),
+        )
+        val albums = LocalGroups.albumsOf("local:downloads", tracks, listOf(albumCol, playlistCol))
+        val playlists = LocalGroups.playlistsOf(listOf(albumCol, playlistCol))
+
+        assertEquals(listOf("Album One"), albums.map { it.title })
+        assertEquals(listOf("Focus Mix"), playlists.map { it.title })
+        assertEquals(BrowseType.PLAYLIST, playlists.single().type)
+    }
 }
